@@ -14,11 +14,11 @@ import statistics
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 
-from perception.contracts import BoundingBox2D, CaptureFrame, TrackFrame
+from perception.privileged_capture.models import BoundingBox2D, CaptureFrame
 
 
 def identity_metrics(
-    tracks: Iterable[TrackFrame],
+    tracks: Iterable[tuple[int, list]],
     ground_truth: Mapping[int, CaptureFrame],
     *,
     min_iou: float = 0.5,
@@ -30,12 +30,12 @@ def identity_metrics(
     last: dict[str, str] = {}
     causes: Counter[str] = Counter()
     visible_objects = 0
-    for frame in tracks:
-        truth = ground_truth.get(frame.stamp.frame_index)
+    for index, frame in tracks:
+        truth = ground_truth.get(index)
         if truth is None:
             continue
-        alive = {t.record.track_id: t for t in frame.tracks}
-        seen = [t for t in frame.tracks if t.record.detector_id is not None]
+        alive = {t.id: t for t in frame}
+        seen = [t for t in frame if t.detector_id is not None]
         objects = [
             o
             for o in truth.objects
@@ -45,7 +45,19 @@ def identity_metrics(
         visible_objects += len(objects)
         pairs = sorted(
             (
-                (_iou(t.bounding_box, o.bounding_box), t.record.track_id, o.instance_id)
+                (
+                    _iou(
+                        t.box,
+                        (
+                            o.bounding_box.x_min,
+                            o.bounding_box.y_min,
+                            o.bounding_box.x_max,
+                            o.bounding_box.y_max,
+                        ),
+                    ),
+                    t.id,
+                    o.instance_id,
+                )
                 for t in seen
                 for o in objects
             ),
@@ -64,11 +76,11 @@ def identity_metrics(
                 old = alive.get(previous)
                 if old is None:
                     causes["previous track archived or terminated"] += 1
-                elif old.record.detector_id is not None:
+                elif old.detector_id is not None:
                     causes["previous track took another detection"] += 1
                 else:
                     causes[
-                        f"previous track alive but unmatched ({old.memory.state.value})"
+                        f"previous track alive but unmatched ({old.visibility})"
                     ] += 1
             last[instance] = track_id
     kept = [i for i in ids if matches[i] >= min_matches]
@@ -91,12 +103,8 @@ def identity_metrics(
 
 
 def _iou(a: BoundingBox2D, b: BoundingBox2D) -> float:
-    width = max(0.0, min(a.x_max, b.x_max) - max(a.x_min, b.x_min))
-    height = max(0.0, min(a.y_max, b.y_max) - max(a.y_min, b.y_min))
+    width = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
     inter = width * height
-    union = (
-        (a.x_max - a.x_min) * (a.y_max - a.y_min)
-        + (b.x_max - b.x_min) * (b.y_max - b.y_min)
-        - inter
-    )
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / union if union > 0 else 0.0

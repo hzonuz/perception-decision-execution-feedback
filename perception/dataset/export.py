@@ -1,4 +1,5 @@
 from __future__ import annotations
+from perception.privileged_capture.codec import capture_dict
 
 import hashlib
 import json
@@ -270,7 +271,7 @@ def _metadata_record(
                 "class_name": item.class_name,
                 "class_id": item.class_id,
                 "bounding_box": (
-                    item.annotation.bounding_box.to_dict()
+                    capture_dict(item.annotation.bounding_box)
                     if item.annotation.bounding_box
                     else None
                 ),

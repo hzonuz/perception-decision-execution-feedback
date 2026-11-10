@@ -3,57 +3,63 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from perception.contracts.base import ContractValidationError, JsonContract
-from perception.contracts.capture import CaptureFrame
-from perception.contracts.common import (
-    CategoricalDistribution,
-    NamedBelief,
-    SCHEMA_VERSION,
-)
-from perception.contracts.relations import RelationPredicate
-from perception.contracts.ssg import SSGSnapshot
+import json
+from dataclasses import asdict
+from perception.types import PREDICATES
+
+ContractValidationError = ValueError
+SCHEMA_VERSION = "1.0.0"
 
 
 @dataclass(frozen=True, slots=True)
-class OntologyConcept(JsonContract):
+class OntologyConcept:
     name: str
     description: str
 
     def __post_init__(self) -> None:
-        if not self.name or not self.description:
+        if not all(
+            isinstance(v, str) and v.strip() for v in (self.name, self.description)
+        ):
             raise ContractValidationError(
                 "ontology concepts require a name and description"
             )
 
 
 @dataclass(frozen=True, slots=True)
-class SimulatorClassMapping(JsonContract):
+class SimulatorClassMapping:
     exact_class: str
     semantic_class: str
     functional_types: tuple[str, ...]
     evidence: str
 
     def __post_init__(self) -> None:
-        if not self.exact_class or not self.semantic_class or not self.evidence:
+        if not all(
+            isinstance(v, str) and v.strip()
+            for v in (self.exact_class, self.semantic_class, self.evidence)
+        ):
             raise ContractValidationError(
                 "simulator mappings require class, semantic, and evidence"
             )
         if len(self.functional_types) != len(set(self.functional_types)):
             raise ContractValidationError("mapping functional types must be unique")
+        if not all(isinstance(v, str) and v for v in self.functional_types):
+            raise ValueError("functional types must be names")
 
 
 @dataclass(frozen=True, slots=True)
-class SimulatorAlias(JsonContract):
+class SimulatorAlias:
     alias: str
     canonical_class: str
 
     def __post_init__(self) -> None:
-        if not self.alias or not self.canonical_class:
+        if not all(
+            isinstance(v, str) and v.strip() for v in (self.alias, self.canonical_class)
+        ):
             raise ContractValidationError("simulator aliases must be non-empty")
 
 
 @dataclass(frozen=True, slots=True)
-class Ontology(JsonContract):
+class Ontology:
     schema_version: str
     ontology_version: str
     semantic_classes: tuple[OntologyConcept, ...]
@@ -62,12 +68,58 @@ class Ontology(JsonContract):
     simulator_aliases: tuple[SimulatorAlias, ...]
     relation_predicates: tuple[str, ...]
 
+    @classmethod
+    def from_dict(cls, raw):
+        expected = {
+            "schema_version",
+            "ontology_version",
+            "semantic_classes",
+            "functional_types",
+            "simulator_mappings",
+            "simulator_aliases",
+            "relation_predicates",
+        }
+        if not isinstance(raw, dict) or set(raw) != expected:
+            raise ValueError("ontology fields do not match the supported format")
+        for name in (
+            "semantic_classes",
+            "functional_types",
+            "simulator_mappings",
+            "simulator_aliases",
+            "relation_predicates",
+        ):
+            if not isinstance(raw[name], list):
+                raise ValueError(f"ontology {name} must be an array")
+        return cls(
+            raw["schema_version"],
+            raw["ontology_version"],
+            tuple(OntologyConcept(**v) for v in raw["semantic_classes"]),
+            tuple(OntologyConcept(**v) for v in raw["functional_types"]),
+            tuple(
+                SimulatorClassMapping(
+                    v["exact_class"],
+                    v["semantic_class"],
+                    tuple(v["functional_types"]),
+                    v["evidence"],
+                )
+                for v in raw["simulator_mappings"]
+            ),
+            tuple(SimulatorAlias(**v) for v in raw["simulator_aliases"]),
+            tuple(raw["relation_predicates"]),
+        )
+
+    def to_dict(self):
+        return json.loads(json.dumps(asdict(self)))
+
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
             raise ContractValidationError(
                 f"unsupported schema_version {self.schema_version!r}"
             )
-        if not self.ontology_version:
+        if (
+            not isinstance(self.ontology_version, str)
+            or not self.ontology_version.strip()
+        ):
             raise ContractValidationError("ontology_version must be non-empty")
         semantic_names = _unique_names(self.semantic_classes, "semantic class")
         functional_names = _unique_names(self.functional_types, "functional type")
@@ -94,7 +146,7 @@ class Ontology(JsonContract):
                 raise ContractValidationError(
                     f"alias {alias.alias!r} points to unknown canonical class"
                 )
-        expected_relations = {predicate.value for predicate in RelationPredicate}
+        expected_relations = PREDICATES
         if set(self.relation_predicates) != expected_relations:
             missing = expected_relations - set(self.relation_predicates)
             extra = set(self.relation_predicates) - expected_relations
@@ -163,7 +215,7 @@ class Ontology(JsonContract):
 
 
 def load_ontology(path: str | Path) -> Ontology:
-    return Ontology.from_json_file(path)
+    return Ontology.from_dict(json.loads(Path(path).read_text()))
 
 
 def _unique_names(concepts: tuple[OntologyConcept, ...], label: str) -> set[str]:

@@ -1,6 +1,6 @@
 """Deterministic contract fixtures."""
 
-from perception.contracts import (
+from perception.privileged_capture.models import (
     SCHEMA_VERSION,
     AgentNode,
     AgentState,
@@ -46,7 +46,9 @@ def oracle_source() -> SourceMetadata:
 
 
 def fixture_stamp() -> FrameStamp:
-    return FrameStamp(episode_id="fixture-episode-001", frame_index=0, timestamp_seconds=0.0)
+    return FrameStamp(
+        episode_id="fixture-episode-001", frame_index=0, timestamp_seconds=0.0
+    )
 
 
 def fixture_agent() -> AgentState:
@@ -92,9 +94,7 @@ def make_capture_frame() -> CaptureFrame:
         relative_depth=7.25,
         visibility_fraction=0.9,
         occlusion_fraction=0.1,
-        attributes=(
-            AttributeValue("unity_tag", "goodGoal", 1.0, source),
-        ),
+        attributes=(AttributeValue("unity_tag", "goodGoal", 1.0, source),),
         source=source,
     )
     return CaptureFrame(

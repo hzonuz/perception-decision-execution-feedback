@@ -1,5 +1,5 @@
 """
-Multi-object tracker and temporal object memory over detector-neutral `DetectionFrame`s.
+Multi-object tracker and temporal object memory over flat detection records.
 
 Per frame: predict every track with constant image-space velocity plus the caller's
 `camera_shift` (ego-motion: how static scene content moved in the image), associate greedily (1) by IoU
@@ -40,34 +40,10 @@ from pathlib import Path
 
 import numpy as np
 
-from perception.contracts import (
-    SCHEMA_VERSION,
-    BoundingBox2D,
-    CategoricalDistribution,
-    DetectionFrame,
-    DetectorObject,
-    FrameStamp,
-    MaskReference,
-    MemoryState,
-    MotionState,
-    ObjectMemory,
-    PrimitiveAction,
-    ProbabilityEntry,
-    SourceMetadata,
-    SourceType,
-    TrackFrame,
-    TrackLifecycle,
-    TrackRecord,
-    TrackState,
-    Vector2,
-)
+from perception.types import Frame, Detection, Track, VISIBLE
 from perception.ontology import Ontology
 
-TRACKER_SOURCE = SourceMetadata(SourceType.TRACKER, "perception_tracker", "1.0.0")
-MEMORY_SOURCE = SourceMetadata(
-    SourceType.TEMPORAL_MEMORY, "perception_tracker", "1.0.0"
-)
-_SEEN = (MemoryState.VISIBLE, MemoryState.PARTIALLY_VISIBLE)
+_SEEN = VISIBLE
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,11 +161,11 @@ def collectable_classes(ontology: Ontology) -> frozenset[str]:
 
 
 def action_camera_shift(
-    action: PrimitiveAction | None, width: int, config: TrackerConfig
+    action: tuple[int | None, int | None] | None, width: int, config: TrackerConfig
 ) -> tuple[float, float]:
     """Ego-motion from the agent's own last action (Animal-AI rotate: 1 = right, 2 = left).
     Turning right moves the scene left. Unknown action = no shift."""
-    rotate = None if action is None else action.rotate
+    rotate = None if action is None else action[1]
     step = config.rotation_shift_fraction * width
     return ({1: -step, 2: step}.get(rotate, 0.0), 0.0)
 
@@ -202,15 +178,15 @@ def is_blackout(image: np.ndarray, config: TrackerConfig) -> bool:
 @dataclass(slots=True)
 class _Track:
     track_id: str
-    box: BoundingBox2D  # last observed
-    mask: MaskReference | None
+    box: tuple[float, float, float, float]  # last observed
+    mask: np.ndarray | None
     predicted: np.ndarray  # xyxy, extrapolated through misses
     size: float  # largest observed box diagonal
     labels: dict[str, float]
     unknown: float
     observations: int
     existence: float
-    last_seen: FrameStamp
+    last_seen: tuple[str, int, float]
     velocity: np.ndarray | None = None
     hits: int = 1
     misses: int = 0
@@ -218,7 +194,7 @@ class _Track:
     age: int = 1
     vanished_close: int = 0
     tracker_confidence: float | None = None
-    state: MemoryState = MemoryState.VISIBLE
+    state: str = "visible"
     occluder: str | None = None
     pending_termination: str | None = None
     last_partial: bool = False  # last observed box was truncated/covered
@@ -236,13 +212,17 @@ class Tracker:
     """
 
     def __init__(
-        self, config: TrackerConfig, terminable_classes: frozenset[str] = frozenset()
+        self, config: TrackerConfig, ontology: Ontology | frozenset[str] = frozenset()
     ) -> None:
         config.validate()
         self.config = config
-        self.terminable_classes = frozenset(terminable_classes)
+        self.terminable_classes = (
+            collectable_classes(ontology)
+            if isinstance(ontology, Ontology)
+            else frozenset(ontology)
+        )
         self._tracks: dict[str, _Track] = {}
-        self._stamp: FrameStamp | None = None
+        self._stamp: tuple[str, int, float] | None = None
         self._next_id = 0
 
     def terminate(self, track_id: str, reason: str) -> None:
@@ -250,23 +230,38 @@ class Tracker:
 
     def update(
         self,
-        frame: DetectionFrame,
-        masks: np.ndarray | None = None,
+        frame: Frame,
+        detections: list[Detection],
         *,
-        observable: bool = True,
-        camera_shift: tuple[float, float] = (0.0, 0.0),
-    ) -> TrackFrame:
-        stamp = frame.stamp
-        if self._stamp is None or stamp.episode_id != self._stamp.episode_id:
+        observable: bool | None = None,
+        camera_shift: tuple[float, float] | None = None,
+    ) -> list[Track]:
+        height, width = frame.image.shape[:2]
+        if len({d.id for d in detections}) != len(detections):
+            raise ValueError("detection IDs must be unique within a frame")
+        for detection in detections:
+            if detection.box[2] > width or detection.box[3] > height:
+                raise ValueError("detection box exceeds the frame")
+            if detection.mask is not None and detection.mask.shape != (height, width):
+                raise ValueError("detection mask dimensions must match the frame")
+        stamp = (frame.episode, frame.index, frame.time)
+        if observable is None:
+            observable = not is_blackout(frame.image, self.config)
+        if camera_shift is None:
+            camera_shift = action_camera_shift(
+                frame.agent.action if frame.agent else None,
+                frame.image.shape[1],
+                self.config,
+            )
+        if self._stamp is None or stamp[0] != self._stamp[0]:
             self._tracks, self._next_id, dt = {}, 0, 0.0
         else:
-            dt = stamp.timestamp_seconds - self._stamp.timestamp_seconds
-            if stamp.frame_index <= self._stamp.frame_index or dt <= 0:
+            dt = stamp[2] - self._stamp[2]
+            if stamp[1] <= self._stamp[1] or dt <= 0:
                 raise ValueError(
                     f"frame stamps must strictly increase: {self._stamp} -> {stamp}"
                 )
         self._stamp = stamp
-        width, height = frame.image_width, frame.image_height
         shift = np.asarray(camera_shift, float)
         for track in self._tracks.values():
             track.age += 1
@@ -274,20 +269,13 @@ class Tracker:
             track.predicted = track.predicted + np.tile(motion, 2)
             track.ego_since_seen = track.ego_since_seen + shift
 
-        lifecycle: dict[str, TrackLifecycle] = {}
+        lifecycle: dict[str, str] = {}
         scores: dict[str, float] = {}
         detector_ids: dict[str, str] = {}
         visibility: dict[str, float | None] = {}
         if observable:
-            objects = frame.objects
-            det_masks = [
-                (
-                    None
-                    if masks is None or o.instance_mask is None
-                    else masks == o.instance_mask.instance_value
-                )
-                for o in objects
-            ]
+            objects = detections
+            det_masks = [o.mask for o in objects]
             matches = self._associate(objects, width)
             owner: dict[int, str] = {}
             for det_index, (track_id, score) in matches.items():
@@ -300,9 +288,7 @@ class Tracker:
                     (
                         owner[j]
                         for j in owner
-                        if _iou(
-                            _xyxy(objects[j].bounding_box), _xyxy(item.bounding_box)
-                        )
+                        if _iou(_xyxy(objects[j].box), _xyxy(item.box))
                         >= self.config.relabel_iou
                     ),
                     None,
@@ -311,36 +297,30 @@ class Tracker:
                     duplicate is None
                 ):  # NMS-free detectors can emit near-identical boxes: track them once
                     owner[det_index] = self._create(item, stamp)
-                    lifecycle[owner[det_index]] = TrackLifecycle.CREATED
+                    lifecycle[owner[det_index]] = "created"
             duplicates = [i for i in range(len(objects)) if i not in owner]
             for det_index, item in enumerate(objects):
                 if det_index in duplicates:
                     continue
                 track = self._tracks[owner[det_index]]
-                detector_ids[track.track_id] = item.detector_id
+                detector_ids[track.track_id] = item.id
                 visibility[track.track_id] = item.confidence
                 full_box = (
-                    track.predicted
-                    if track.track_id in scores
-                    else _xyxy(item.bounding_box)
+                    track.predicted if track.track_id in scores else _xyxy(item.box)
                 )
                 cover, occluder = self._coverage(
                     full_box, det_index, objects, det_masks, owner, width, height
                 )
                 partial = (
-                    _touches_edge(item.bounding_box, self.config.edge_margin_px)
+                    _touches_edge(item.box, self.config.edge_margin_px, width, height)
                     or cover >= self.config.partial_coverage
                 )
                 if track.track_id in scores:
                     lifecycle[track.track_id] = (
-                        TrackLifecycle.UPDATED
-                        if track.state in _SEEN
-                        else TrackLifecycle.REAPPEARED
+                        "updated" if track.state in _SEEN else "reappeared"
                     )
                     self._hit(track, item, stamp, scores[track.track_id], partial)
-                track.state = (
-                    MemoryState.PARTIALLY_VISIBLE if partial else MemoryState.VISIBLE
-                )
+                track.state = "partially_visible" if partial else "visible"
                 track.last_partial = partial
                 track.occluder = (
                     occluder
@@ -350,25 +330,25 @@ class Tracker:
             matched = set(owner.values())
             for track in self._tracks.values():
                 if track.track_id not in matched:
-                    lifecycle[track.track_id] = TrackLifecycle.MISSED
+                    lifecycle[track.track_id] = "missed"
                     self._miss(track, objects, det_masks, owner, width, height)
         else:
             for track in self._tracks.values():
-                lifecycle[track.track_id] = TrackLifecycle.MISSED
-                track.state = MemoryState.UNOBSERVABLE
+                lifecycle[track.track_id] = "missed"
+                track.state = "unobservable"
                 track.existence *= self.config.unobservable_decay
 
         for track in self._tracks.values():
             if track.pending_termination is not None:
-                track.state, track.existence = MemoryState.TERMINATED, 0.0
-                lifecycle[track.track_id] = TrackLifecycle.TERMINATED
+                track.state, track.existence = "terminated", 0.0
+                lifecycle[track.track_id] = "terminated"
             elif (
                 observable
                 and track.track_id not in detector_ids
                 and track.consecutive_misses >= self.config.min_misses_to_archive
                 and track.existence < self.config.archive_existence
             ):
-                lifecycle[track.track_id] = TrackLifecycle.ARCHIVED
+                lifecycle[track.track_id] = "archived"
         states = tuple(
             self._state(
                 track,
@@ -384,21 +364,20 @@ class Tracker:
         self._tracks = {
             key: track
             for key, track in self._tracks.items()
-            if lifecycle[key]
-            not in (TrackLifecycle.ARCHIVED, TrackLifecycle.TERMINATED)
+            if lifecycle[key] not in ("archived", "terminated")
         }
-        return TrackFrame(SCHEMA_VERSION, stamp, observable, states, TRACKER_SOURCE)
+        return list(states)
 
     def _associate(
-        self, objects: tuple[DetectorObject, ...], width: int
+        self, objects: list[Detection], width: int
     ) -> dict[int, tuple[str, float]]:
         tracks = list(self._tracks.values())
         pairs = []
         for det_index, item in enumerate(objects):
-            box = _xyxy(item.bounding_box)
+            box = _xyxy(item.box)
             for track in tracks:
                 overlap = _iou(track.predicted, box)
-                similarity = _class_similarity(track.labels, item.semantic_distribution)
+                similarity = _class_similarity(track.labels, item.scores)
                 if overlap >= self.config.min_iou and (
                     similarity >= self.config.min_class_similarity
                     or overlap >= self.config.relabel_iou
@@ -412,15 +391,15 @@ class Tracker:
         for det_index, item in enumerate(objects):
             if det_index in matches:
                 continue
-            centre = _centre(_xyxy(item.bounding_box))
-            size = _diagonal(_xyxy(item.bounding_box))
+            centre = _centre(_xyxy(item.box))
+            size = _diagonal(_xyxy(item.box))
             for track in tracks:
                 last_size = _diagonal(_xyxy(track.box))
                 if track.track_id in taken or max(
                     size, last_size
                 ) > self.config.max_scale_change * max(min(size, last_size), 1.0):
                     continue
-                similarity = _class_similarity(track.labels, item.semantic_distribution)
+                similarity = _class_similarity(track.labels, item.scores)
                 distance = min(
                     np.linalg.norm(centre - _centre(_xyxy(track.box))),
                     np.linalg.norm(centre - _centre(track.predicted)),
@@ -436,19 +415,19 @@ class Tracker:
         matches.update(_greedy(pairs))
         return matches
 
-    def _create(self, item: DetectorObject, stamp: FrameStamp) -> str:
-        track_id = f"{stamp.episode_id}:track-{self._next_id:04d}"
+    def _create(self, item: Detection, stamp: tuple[str, int, float]) -> str:
+        track_id = f"{stamp[0]}:track-{self._next_id:04d}"
         self._next_id += 1
-        box = _xyxy(item.bounding_box)
-        distribution = item.semantic_distribution
+        box = _xyxy(item.box)
+        distribution = item.scores
         self._tracks[track_id] = _Track(
             track_id=track_id,
-            box=item.bounding_box,
-            mask=item.instance_mask,
+            box=item.box,
+            mask=item.mask,
             predicted=box,
             size=_diagonal(box),
-            labels={e.label: e.probability for e in distribution.entries},
-            unknown=distribution.unknown_probability,
+            labels=dict(distribution),
+            unknown=item.unknown,
             observations=1,
             existence=self.config.initial_existence * item.confidence,
             last_seen=stamp,
@@ -458,18 +437,18 @@ class Tracker:
     def _hit(
         self,
         track: _Track,
-        item: DetectorObject,
-        stamp: FrameStamp,
+        item: Detection,
+        stamp: tuple[str, int, float],
         score: float,
         partial: bool,
     ) -> None:
         config = self.config
-        box = _xyxy(item.bounding_box)
+        box = _xyxy(item.box)
         if (
             not partial
         ):  # a truncated box has a biased centre, so it would corrupt the velocity
             if not track.last_partial:
-                elapsed = stamp.timestamp_seconds - track.last_seen.timestamp_seconds
+                elapsed = stamp[2] - track.last_seen[2]
                 measured = (
                     _centre(box) - _centre(_xyxy(track.box)) - track.ego_since_seen
                 ) / elapsed
@@ -484,15 +463,13 @@ class Tracker:
             track.size = max(track.size, _diagonal(box))
         track.predicted = box
         weight = min(track.observations, config.class_memory)
-        observed = {e.label: e.probability for e in item.semantic_distribution.entries}
+        observed = dict(item.scores)
         track.labels = {
             label: (track.labels.get(label, 0.0) * weight + observed.get(label, 0.0))
             / (weight + 1)
             for label in track.labels.keys() | observed.keys()
         }
-        track.unknown = (
-            track.unknown * weight + item.semantic_distribution.unknown_probability
-        ) / (weight + 1)
+        track.unknown = (track.unknown * weight + item.unknown) / (weight + 1)
         track.observations += 1
         track.existence += (1 - track.existence) * config.hit_gain * item.confidence
         track.tracker_confidence = (
@@ -501,8 +478,8 @@ class Tracker:
             else 0.5 * (track.tracker_confidence + score)
         )
         track.box, track.mask, track.last_seen = (
-            item.bounding_box,
-            item.instance_mask,
+            item.box,
+            item.mask,
             stamp,
         )
         track.hits += 1
@@ -533,19 +510,19 @@ class Tracker:
                     cover, occluder = retained_cover, retained.track_id
         area_fraction = _area(_xyxy(track.box)) / (width * height)
         # Left through the edge it was cut by (e.g. the agent turned): gone from view, not lost.
-        left_frame = _touches_edge(track.box, config.edge_margin_px) and (
-            track.consecutive_misses == 1 or track.state is MemoryState.OUT_OF_VIEW
-        )
+        left_frame = _touches_edge(
+            track.box, config.edge_margin_px, width, height
+        ) and (track.consecutive_misses == 1 or track.state == "out_of_view")
         if inside < config.out_of_view_fraction or left_frame:
             track.state, track.occluder, track.vanished_close = (
-                MemoryState.OUT_OF_VIEW,
+                "out_of_view",
                 None,
                 0,
             )
             track.existence *= config.out_of_view_decay
         elif cover >= config.occlusion_coverage:
             track.state, track.occluder, track.vanished_close = (
-                MemoryState.OCCLUDED,
+                "occluded",
                 occluder,
                 0,
             )
@@ -566,7 +543,7 @@ class Tracker:
             track.vanished_close = track.vanished_close + 1 if close else 0
             if track.vanished_close >= config.termination_misses:
                 track.pending_termination = "vanished_in_view_at_close_range"
-            track.state, track.occluder = MemoryState.LOST, None
+            track.state, track.occluder = "lost", None
             track.existence *= config.lost_decay
 
     def _coverage(
@@ -578,9 +555,9 @@ class Tracker:
         union = np.zeros((y1 - y0, x1 - x0), bool)
         best, best_owner = 0.0, None
         for index, item in enumerate(objects):
-            other = item.bounding_box
+            other = item.box
             if (
-                index == own_index or other.y_max < box[3]
+                index == own_index or other[3] < box[3]
             ):  # only nearer (lower bottom edge) objects occlude
                 continue
             if det_masks[index] is not None:
@@ -588,12 +565,8 @@ class Tracker:
             else:
                 region = np.zeros_like(union)
                 region[
-                    max(int(other.y_min) - y0, 0) : max(
-                        int(math.ceil(other.y_max)) - y0, 0
-                    ),
-                    max(int(other.x_min) - x0, 0) : max(
-                        int(math.ceil(other.x_max)) - x0, 0
-                    ),
+                    max(int(other[1]) - y0, 0) : max(int(math.ceil(other[3])) - y0, 0),
+                    max(int(other[0]) - x0, 0) : max(int(math.ceil(other[2])) - x0, 0),
                 ] = True
             share = float(region.mean())
             if share > best:
@@ -603,82 +576,54 @@ class Tracker:
 
     def _state(
         self, track, stamp, lifecycle, score, detector_id, confidence, height
-    ) -> TrackState:
-        speed = (
-            None if track.velocity is None else float(np.linalg.norm(track.velocity))
-        )
-        motion = (
-            MotionState.UNKNOWN
-            if speed is None
+    ) -> Track:
+        visible = (
+            confidence
+            if track.state in _SEEN
             else (
-                MotionState.MOVING
-                if speed > self.config.moving_speed_px_s
-                else MotionState.STATIONARY
+                0.0
+                if track.state in ("occluded", "out_of_view", "terminated")
+                else None
             )
         )
-        if track.state in _SEEN:
-            visible: float | None = confidence
-        elif track.state in (
-            MemoryState.OCCLUDED,
-            MemoryState.OUT_OF_VIEW,
-            MemoryState.TERMINATED,
-        ):
-            visible = 0.0
-        else:
-            visible = None  # LOST / UNOBSERVABLE: whether it could be seen is unknown
-        entries = tuple(
-            ProbabilityEntry(label, p)
+        scores = {
+            label: p
             for label, p in sorted(track.labels.items(), key=lambda kv: -kv[1])
             if p > 0
-        )
-        unknown = max(0.0, 1.0 - sum(e.probability for e in entries))
-        return TrackState(
-            record=TrackRecord(
-                track.track_id,
-                detector_id,
-                stamp,
-                lifecycle,
-                score,
-                track.age,
-                track.misses,
-                None,
-                motion,
-                TRACKER_SOURCE,
-            ),
-            memory=ObjectMemory(
-                track.track_id,
-                track.state,
-                visible,
-                min(max(track.existence, 0.0), 1.0),
-                track.last_seen,
-                stamp,
-                track.age,
-                MEMORY_SOURCE,
-            ),
-            semantic_distribution=CategoricalDistribution(entries, unknown),
-            bounding_box=track.box,
-            instance_mask=track.mask,
-            image_velocity=(
+        }
+        return Track(
+            id=track.track_id,
+            box=track.box,
+            scores=scores,
+            unknown=max(0.0, 1.0 - sum(scores.values())),
+            visibility=track.state,
+            existence=min(max(track.existence, 0.0), 1.0),
+            age=track.age,
+            hits=track.hits,
+            misses=track.misses,
+            last_seen=track.last_seen[1],
+            last_seen_time=track.last_seen[2],
+            lifecycle=lifecycle,
+            detector_id=detector_id,
+            confidence=track.tracker_confidence,
+            visibility_probability=visible,
+            association_confidence=score,
+            velocity=(
                 None
                 if track.velocity is None
-                else Vector2(*(float(v) for v in track.velocity))
+                else tuple(float(v) for v in track.velocity)
             ),
-            relative_depth=1.0 - track.box.y_max / height,
-            hits=track.hits,
-            tracker_confidence=track.tracker_confidence,
-            occluder_track_id=(
-                track.occluder if track.occluder in self._tracks else None
-            ),
+            relative_depth=1.0 - track.box[3] / height,
+            occluder_id=track.occluder if track.occluder in self._tracks else None,
             termination_reason=(
-                track.pending_termination
-                if track.state is MemoryState.TERMINATED
-                else None
+                track.pending_termination if track.state == "terminated" else None
             ),
+            mask=track.mask,
         )
 
 
 def _greedy(pairs: list[tuple[float, int, str]]) -> dict[int, tuple[str, float]]:
-    # ponytail: greedy by score, not Hungarian; swap in scipy.optimize.linear_sum_assignment if
+    # shortcut: greedy by score, not Hungarian; swap in scipy.optimize.linear_sum_assignment if
     # dense crowds of same-class objects start trading IDs.
     matches: dict[int, tuple[str, float]] = {}
     used: set[str] = set()
@@ -690,11 +635,11 @@ def _greedy(pairs: list[tuple[float, int, str]]) -> dict[int, tuple[str, float]]
 
 
 def _class_similarity(
-    labels: dict[str, float], distribution: CategoricalDistribution
+    labels: dict[str, float], distribution: dict[str, float]
 ) -> float:
     """Cosine similarity over known classes; 1.0 when either side has no class evidence (unknown
     is not a contradiction)."""
-    other = {e.label: e.probability for e in distribution.entries}
+    other = dict(distribution)
     norm = math.sqrt(
         sum(p * p for p in labels.values()) * sum(p * p for p in other.values())
     )
@@ -705,8 +650,8 @@ def _class_similarity(
     )
 
 
-def _xyxy(box: BoundingBox2D) -> np.ndarray:
-    return np.array([box.x_min, box.y_min, box.x_max, box.y_max], float)
+def _xyxy(box: tuple[float, float, float, float]) -> np.ndarray:
+    return np.asarray(box, dtype=float)
 
 
 def _centre(box: np.ndarray) -> np.ndarray:
@@ -747,10 +692,12 @@ def _box_coverage(box: np.ndarray, cover: np.ndarray, width: int, height: int) -
     return inter / area if area > 0 else 0.0
 
 
-def _touches_edge(box: BoundingBox2D, margin: float) -> bool:
+def _touches_edge(
+    box: tuple[float, float, float, float], margin: float, width: int, height: int
+) -> bool:
     return (
-        box.x_min <= margin
-        or box.y_min <= margin
-        or box.x_max >= box.image_width - margin
-        or box.y_max >= box.image_height - margin
+        box[0] <= margin
+        or box[1] <= margin
+        or box[2] >= width - margin
+        or box[3] >= height - margin
     )

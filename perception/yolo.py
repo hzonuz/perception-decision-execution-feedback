@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import time
 from collections.abc import Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,18 +8,20 @@ import numpy as np
 import torch
 from ultralytics.utils.ops import scale_masks
 
-from perception.contracts import FrameStamp, SourceMetadata, SourceType
-from perception.inference.detector import (
-    Detection,
-    Detector,
-    Frame,
-    Timing,
-    build_detection,
-    resolve_device,
-)
+from perception.types import Detection, Frame
 
 
-class YoloDetector(Detector):
+def resolve_device(device="auto", *, deterministic=False):
+    if device != "auto":
+        return device
+    if deterministic:
+        return "cpu"
+    if torch.cuda.is_available():
+        return "cuda:0"
+    return "mps" if torch.backends.mps.is_available() else "cpu"
+
+
+class YoloDetector:
     name = "ultralytics_yolo_segmentation"
 
     def __init__(
@@ -53,12 +53,6 @@ class YoloDetector(Detector):
         self.image_size = image_size
         self.confidence_threshold = confidence_threshold
         self.max_detections = max_detections
-        self.source = SourceMetadata(
-            SourceType.DETECTOR,
-            self.name,
-            self.version,
-            configuration_id=Path(weights).as_posix(),
-        )
         # Warm up so first-call setup (weights to device, kernel compilation) stays out of latency.
         self.model.predict(
             np.zeros((image_size, image_size, 3), np.uint8),
@@ -67,12 +61,16 @@ class YoloDetector(Detector):
             verbose=False,
         )
 
-    def detect_batch(self, frames: Sequence[Frame]) -> list[Detection]:
-        if not frames:
+    def detect(self, image: np.ndarray) -> list[Detection]:
+        return self.detect_batch([image])[0]
+
+    def detect_batch(self, images: Sequence[np.ndarray]) -> list[list[Detection]]:
+        for image in images:
+            Frame("validation", 0, 0.0, image)
+        if not images:
             return []
         results = self.model.predict(
-            # Ultralytics reads numpy arrays as BGR (OpenCV order) — the order it trained on.
-            [np.ascontiguousarray(frame.image[..., ::-1]) for frame in frames],
+            [np.ascontiguousarray(image[..., ::-1]) for image in images],
             imgsz=self.image_size,
             conf=self.confidence_threshold,
             max_det=self.max_detections,
@@ -80,22 +78,11 @@ class YoloDetector(Detector):
             retina_masks=True,
             verbose=False,
         )
-        detections = []
-        for frame, result in zip(frames, results, strict=True):
-            start = time.perf_counter()
-            detection = detection_from_result(result, frame.stamp, self.source)
-            convert_ms = (time.perf_counter() - start) * 1000
-            timing = replace(
-                detection.timing,
-                postprocess_ms=detection.timing.postprocess_ms + convert_ms,
-            )
-            detections.append(replace(detection, timing=timing))
-        return detections
+        return [detection_from_result(result) for result in results]
 
 
-def detection_from_result(
-    result: Any, stamp: FrameStamp, source: SourceMetadata
-) -> Detection:
+def detection_from_result(result: Any) -> list[Detection]:
+    """Convert Ultralytics outputs, preserving same-anchor grouping and mask ownership."""
     height, width = (int(value) for value in result.orig_shape)
     boxes = _numpy(result.boxes.xyxy) if result.boxes is not None else np.zeros((0, 4))
     confidences = _numpy(result.boxes.conf) if result.boxes is not None else np.zeros(0)
@@ -129,14 +116,52 @@ def detection_from_result(
         )
         label = str(result.names[int(class_id)])
         scores[label] = max(scores.get(label, 0.0), float(confidence))
-    speed = getattr(result, "speed", None) or {}  # Ultralytics' per-image stage split
-    timing = Timing(
-        *(
-            float(speed.get(k) or 0.0)
-            for k in ("preprocess", "inference", "postprocess")
+    return build_detections(width, height, list(grouped.values()))
+
+
+def build_detections(width, height, candidates) -> list[Detection]:
+    kept = []
+    for box, scores, mask in candidates:
+        x0, x1 = (min(max(float(v), 0.0), width) for v in (box[0], box[2]))
+        y0, y1 = (min(max(float(v), 0.0), height) for v in (box[1], box[3]))
+        scores = {
+            label: min(max(float(p), 0.0), 1.0) for label, p in scores.items() if p > 0
+        }
+        if x0 < x1 and y0 < y1 and scores:
+            if mask is not None and mask.shape != (height, width):
+                raise ValueError("mask dimensions must match the image")
+            kept.append(((x0, y0, x1, y1), scores, mask))
+    kept.sort(key=lambda item: -max(item[1].values()))
+    instance_map = np.zeros((height, width), np.uint16)
+    for i in reversed(range(len(kept))):
+        mask = kept[i][2]
+        if mask is not None:
+            instance_map[mask.astype(bool)] = i + 1
+    detections = []
+    for i, (box, scores, mask) in enumerate(kept):
+        total = sum(scores.values())
+        scale = 1 / total if total > 1 else 1.0
+        normalized = {
+            label: p * scale
+            for label, p in sorted(scores.items(), key=lambda kv: -kv[1])
+        }
+        pixels = instance_map == i + 1 if mask is not None else None
+        if pixels is not None:
+            if not pixels.any():
+                pixels = None
+            else:
+                pixels.flags.writeable = False
+        detections.append(
+            Detection(
+                f"det_{i:04d}",
+                box,
+                normalized,
+                max(0.0, 1 - sum(normalized.values())),
+                max(scores.values()),
+                pixels,
+            )
         )
-    )
-    return build_detection(stamp, width, height, list(grouped.values()), source, timing)
+    return detections
 
 
 def _numpy(value: Any) -> np.ndarray:

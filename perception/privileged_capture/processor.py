@@ -1,5 +1,7 @@
 from __future__ import annotations
+from perception.privileged_capture.codec import capture_from_dict, capture_dict
 
+import json
 import hashlib
 import math
 import re
@@ -8,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from perception.contracts import (
+from perception.privileged_capture.models import (
     SCHEMA_VERSION,
     AgentNode,
     CaptureFrame,
@@ -81,13 +83,17 @@ def process_capture(
         frame = _capture_frame(root, raw, ontology)
         ontology.validate_capture(frame)
         capture_relative = Path("annotations") / episode_id / f"{frame_index:06d}.json"
-        _write(root / capture_relative, frame.to_json())
+        _write(
+            root / capture_relative, json.dumps(capture_dict(frame), allow_nan=False)
+        )
         captures.append(capture_relative.as_posix())
 
         oracle = _oracle_snapshot(frame, ages)
         ontology.validate_ssg(oracle)
         oracle_relative = Path("oracle") / episode_id / f"{frame_index:06d}.json"
-        _write(root / oracle_relative, oracle.to_json())
+        _write(
+            root / oracle_relative, json.dumps(capture_dict(oracle), allow_nan=False)
+        )
         oracles.append(oracle_relative.as_posix())
 
     persistent = sorted(
@@ -271,7 +277,7 @@ def _capture_frame(root: Path, raw: dict[str, Any], ontology: Ontology) -> Captu
         "contact_events": contacts,
         "source": source,
     }
-    return CaptureFrame.from_dict(payload)
+    return capture_from_dict(payload)
 
 
 def _oracle_snapshot(

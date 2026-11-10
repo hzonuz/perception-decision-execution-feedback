@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from perception.contracts import CaptureFrame, ObjectAnnotation
+from perception.privileged_capture.models import CaptureFrame, ObjectAnnotation
 from perception.jsonio import boolean_field as _boolean
 from perception.jsonio import integer_field as _integer
 from perception.jsonio import number_field as _number

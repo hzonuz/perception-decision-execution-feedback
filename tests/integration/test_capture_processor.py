@@ -1,4 +1,5 @@
 from __future__ import annotations
+from perception.privileged_capture.codec import read_capture, read_oracle
 
 import json
 import struct
@@ -7,7 +8,7 @@ import unittest
 import zlib
 from pathlib import Path
 
-from perception.contracts import CaptureFrame, SSGSnapshot
+from perception.privileged_capture.models import CaptureFrame, SSGSnapshot
 from perception.privileged_capture import process_capture
 
 
@@ -35,16 +36,12 @@ class CaptureProcessorIntegrationTests(unittest.TestCase):
                 report["persistent_instance_ids"],
                 ["capture-test:instance-000001"],
             )
-            first = CaptureFrame.from_json_file(
-                capture_root / "annotations/capture-test/000000.json"
+            first = read_capture(capture_root / "annotations/capture-test/000000.json")
+            second = read_capture(capture_root / "annotations/capture-test/000001.json")
+            oracle = read_oracle(capture_root / "oracle/capture-test/000001.json")
+            self.assertEqual(
+                first.objects[0].instance_id, second.objects[0].instance_id
             )
-            second = CaptureFrame.from_json_file(
-                capture_root / "annotations/capture-test/000001.json"
-            )
-            oracle = SSGSnapshot.from_json_file(
-                capture_root / "oracle/capture-test/000001.json"
-            )
-            self.assertEqual(first.objects[0].instance_id, second.objects[0].instance_id)
             self.assertEqual(oracle.objects[0].track_age_frames, 2)
             self.assertTrue(oracle.source.privileged)
 
@@ -65,9 +62,7 @@ class CaptureProcessorIntegrationTests(unittest.TestCase):
 
             process_capture(capture_root, ROOT / "configs/ontology.json")
 
-            frame = CaptureFrame.from_json_file(
-                capture_root / "annotations/capture-test/000000.json"
-            )
+            frame = read_capture(capture_root / "annotations/capture-test/000000.json")
             self.assertEqual(frame.objects[0].visibility_fraction, 1.0)
             self.assertEqual(frame.objects[0].occlusion_fraction, 0.0)
 
@@ -149,7 +144,9 @@ def _raw_frame(frame_index: int, rgb_path: str, mask_path: str) -> dict[str, obj
     }
 
 
-def _write_png(path: Path, width: int, height: int, color: tuple[int, int, int]) -> None:
+def _write_png(
+    path: Path, width: int, height: int, color: tuple[int, int, int]
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = b"".join(b"\x00" + bytes(color) * width for _ in range(height))
 

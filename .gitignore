@@ -71,3 +71,7 @@ perception_capture.json
 
 
 .ipynb_checkpoints/
+
+# Separate local Unity checkout and generated diagram preview
+/animal-ai-unity/
+/mermaid-diagram.png

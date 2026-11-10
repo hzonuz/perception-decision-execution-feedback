@@ -1,4 +1,5 @@
 from __future__ import annotations
+from perception.privileged_capture.codec import read_capture
 
 import math
 from collections import defaultdict
@@ -6,7 +7,11 @@ from pathlib import Path
 
 from PIL import Image
 
-from perception.contracts import CaptureFrame, ContractValidationError, ObjectAnnotation
+from perception.privileged_capture.models import (
+    CaptureFrame,
+    ContractValidationError,
+    ObjectAnnotation,
+)
 from perception.dataset.geometry import instance_pixels, pixel_box, polygons
 from perception.dataset.models import DatasetConfig, DatasetObject, Issue, Sample
 from perception.ontology import Ontology
@@ -31,7 +36,7 @@ def load_samples(
             )
         for path in paths:
             try:
-                frame = CaptureFrame.from_json_file(path)
+                frame = read_capture(path)
             except (OSError, ValueError) as exc:
                 issues.append(Issue("error", "malformed_annotation", f"{path}: {exc}"))
                 continue

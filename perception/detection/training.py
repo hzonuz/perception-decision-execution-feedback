@@ -2,11 +2,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import yaml
-
-from perception.jsonio import sanitize
 
 
 def validate_dataset(
@@ -55,23 +52,3 @@ def validate_dataset(
         if not (root / record["image"]).is_file():
             raise FileNotFoundError(f"test image is missing: {record['image']}")
     return root, names, records
-
-
-def ultralytics_metrics(metrics: Any) -> dict[str, Any]:
-    return sanitize(
-        {
-            "box": {
-                "precision": metrics.box.mp,
-                "recall": metrics.box.mr,
-                "map50": metrics.box.map50,
-                "map50_95": metrics.box.map,
-            },
-            "mask": {
-                "precision": metrics.seg.mp,
-                "recall": metrics.seg.mr,
-                "map50": metrics.seg.map50,
-                "map50_95": metrics.seg.map,
-            },
-            "per_class": metrics.summary(),
-        }
-    )
