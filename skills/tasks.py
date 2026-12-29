@@ -287,15 +287,15 @@ def drop_arena(level, rng):
     many, few = ((3, 0), (3, 1), (2, 1))[level]
     side = rng.choice((-1, 1))  # -1 = left of the agent
     width, height, goals = rng.uniform(2, 3), rng.uniform(1, 1.5), []
-    for s in [side] * many + [-side] * few:
+    for direction in [side] * many + [-side] * few:
         while True:
-            g = (20 + s * rng.uniform(5, 15), 0, rng.uniform(14, 32))
-            if all(math.dist(g, other) > 4 for other in goals):
-                goals.append(g)
+            position = (20 + direction * rng.uniform(5, 15), 0, rng.uniform(14, 32))
+            if all(math.dist(position, other) > 4 for other in goals):
+                goals.append(position)
                 break
     return {
         "items": [agent(20, height, 3), item("Wall", (20, 0, 20), (width, height, 38), 0, BLUE),
-                  *(item("GoodGoalMulti", g, (2, 2, 2)) for g in goals)],
+                  *(item("GoodGoalMulti", position, (2, 2, 2)) for position in goals)],
         "side": side,
     }
 
@@ -308,7 +308,10 @@ def drop_signal(prev, cur, arena):
 
 def drop_key(obs):
     # Bin the turn angle in 30-degree increments.
-    return int(obs[1] > obs[0]) - int(obs[0] > obs[1]), max(-3, min(3, round(float(obs[-1]) * 3)))
+    left, right = obs[:2]
+    direction = int(right > left) - int(left > right)
+    turn_bin = round(float(obs[-1]) * 3)
+    return direction, max(-3, min(3, turn_bin))
 
 
 def task(name, algo, arena, signal, slots, horizon, levels, actions=MOVE, relations=(), latch=False, key=None,

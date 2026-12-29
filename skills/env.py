@@ -122,15 +122,36 @@ class SkillEnv(SkillControl):
 
 
 def run_episode(env, agent, arena, learn=True, record=False):
-    obs, total, frames = env.reset(arena), 0.0, []
+    obs = env.reset(arena)
+    total = 0.0
+    frames = [env.state] if record else []
     while True:
-        if record:
-            frames.append(env.state)
         action = agent.act(obs, greedy=not learn)
-        obs2, reward, done, state = env.step(action)
+        next_obs, reward, done, state = env.step(action)
         if learn:
-            agent.observe(obs, action, reward, obs2, done)
-        obs, total = obs2, total + reward
+            agent.observe(obs, action, reward, next_obs, done)
+        if record:
+            frames.append(state)
+        total += reward
         if done:
-            return {"return": total, "success": state["success"], "steps": state["t"], "gained": state["gained"],
-                    "level": arena["level"], "reason": state["reason"], "frames": frames + [state] if record else []}
+            break
+        obs = next_obs
+    return {
+        "return": total,
+        "success": state["success"],
+        "steps": state["t"],
+        "gained": state["gained"],
+        "level": arena["level"],
+        "reason": state["reason"],
+        "frames": frames,
+    }
+
+
+def evaluate_levels(env, agent, arenas, per_level=None):
+    for level in range(env.task["levels"]):
+        chosen = [arena for arena in arenas if arena["level"] == level][:per_level]
+        episodes = [run_episode(env, agent, arena, learn=False) for arena in chosen]
+        row = {"level": level, "episodes": len(episodes)}
+        for metric in ("success", "return", "steps"):
+            row[metric] = float(np.mean([episode[metric] for episode in episodes]))
+        yield row

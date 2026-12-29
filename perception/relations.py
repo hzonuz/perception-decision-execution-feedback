@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from perception.boxes import area as box_area, intersection, iou as box_iou
 from perception.types import Frame, Node, Relation, PREDICATES, VISIBLE
 
 GEOMETRY = "geometry"
@@ -244,7 +245,7 @@ def _pairwise(builder, context, visible, emit) -> None:
             first, second = sorted(
                 (a, b), key=lambda n: n.id
             )  # symmetric: emitted once
-            iou = _iou(a.box, b.box)
+            iou = box_iou(a.box, b.box)
             if iou >= c.overlap_min_iou:
                 emit(
                     first.id,
@@ -432,7 +433,7 @@ def _occlusion(builder, context, emit) -> None:
 
 def _front_cover(builder, node: Node, nodes) -> tuple[Node | None, float]:
     best, best_cover = None, 0.0
-    area = _area(node.box)
+    area = box_area(node.box)
     for other in nodes:
         if (
             other is node
@@ -441,7 +442,7 @@ def _front_cover(builder, node: Node, nodes) -> tuple[Node | None, float]:
             or area <= 0
         ):
             continue
-        cover = _intersection(node.box, other.box) / area
+        cover = intersection(node.box, other.box) / area
         if cover > best_cover:
             best, best_cover = other, cover
     return best, best_cover
@@ -651,19 +652,3 @@ def _segment_hits_box(
         if x0 <= x <= x1 and y0 <= y <= y1:
             return True
     return False
-
-
-def _area(box: np.ndarray) -> float:
-    return max(box[2] - box[0], 0.0) * max(box[3] - box[1], 0.0)
-
-
-def _intersection(a: np.ndarray, b: np.ndarray) -> float:
-    return max(min(a[2], b[2]) - max(a[0], b[0]), 0.0) * max(
-        min(a[3], b[3]) - max(a[1], b[1]), 0.0
-    )
-
-
-def _iou(a: np.ndarray, b: np.ndarray) -> float:
-    inter = _intersection(a, b)
-    union = _area(a) + _area(b) - inter
-    return inter / union if union > 0 else 0.0

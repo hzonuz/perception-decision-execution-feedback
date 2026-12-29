@@ -6,7 +6,7 @@ from decision.tasks import STEP_LIMIT
 from perception.sources import FIXED_TIMESTEP_SECONDS
 from perception.types import VISIBLE
 from skills.env import DECISION_PERIOD, SkillEnv
-from skills.execution import GROUPS, REMEMBERED, SkillExecution, can_locate, load_policy
+from skills.execution import GROUPS, REMEMBERED, SkillExecution, can_locate, label, load_policy
 from skills.tasks import TASKS
 
 SKILLS = tuple(TASKS)
@@ -33,36 +33,41 @@ MAX_DECISIONS = 12
 ACHIEVED = ("centred", "goal_visible", "plateau", "dropping", "reward")
 
 
-def label(node):
-    return max(node.scores, key=node.scores.get, default=None)
-
-
 def underfoot(node, height, width):
     x0, y0, x1, y1 = node.box
     return label(node) in GROUPS["wall"] and y1 >= 0.97 * height and y0 >= 0.45 * height and x1 - x0 >= 0.6 * width
 
 
 def read_atoms(graph, shape, on_platform, last=None, timed_out=False):
-    nodes = [n for n in graph.nodes if n.existence >= 0.5]
-    kinds = {label(n) for n in nodes if n.visibility in VISIBLE and not underfoot(n, *shape[:2])}
-    rewards = {n.id for n in nodes if label(n) in REWARDS}
+    visible = set()
+    goal_ids = set()
+    remembers_goal = False
+    for node in graph.nodes:
+        if node.existence < 0.5:
+            continue
+        kind = label(node)
+        if kind in REWARDS:
+            goal_ids.add(node.id)
+            if node.visibility in REMEMBERED:
+                remembers_goal = True
+        if node.visibility in VISIBLE and not underfoot(node, *shape[:2]):
+            visible.add(kind)
 
-    subjects = rewards | {"agent"}
     relations = {}
     for edge in graph.relations:
-        if edge.subject in subjects:
-            relations[edge.predicate] = max(relations.get(edge.predicate, 0), edge.probability)
+        if edge.subject == "agent" or edge.subject in goal_ids:
+            previous = relations.get(edge.predicate, 0)
+            relations[edge.predicate] = max(previous, edge.probability)
 
-    # Geometric relations already include the confidence of both objects.
-    visible_danger = bool(kinds & GROUPS["danger"])
-    true = {
-        "goal": bool(kinds & GROUPS["goal"]),
-        "yellow_goal": bool(kinds & GROUPS["multi"]),
-        "ramp": bool(kinds & GROUPS["ramp"]),
-        "wall": bool(kinds & GROUPS["wall"]),
-        "danger": visible_danger,
-        "remembered_goal": not kinds & REWARDS and any(n.id in rewards and n.visibility in REMEMBERED for n in nodes),
-        "remembered_danger": not visible_danger and bool(hazard_ids(graph)),
+    sees_danger = bool(visible & GROUPS["danger"])
+    beliefs = {
+        "goal": bool(visible & GROUPS["goal"]),
+        "yellow_goal": bool(visible & GROUPS["multi"]),
+        "ramp": bool(visible & GROUPS["ramp"]),
+        "wall": bool(visible & GROUPS["wall"]),
+        "danger": sees_danger,
+        "remembered_goal": remembers_goal and visible.isdisjoint(REWARDS),
+        "remembered_danger": not sees_danger and bool(hazard_ids(graph)),
         "goal_on_platform": relations.get("on", 0) >= 0.25,
         "danger_ahead": relations.get("danger_between", 0) >= 0.25,
         "goal_blocked": relations.get("path_blocked_by", 0) >= 0.25,
@@ -72,18 +77,23 @@ def read_atoms(graph, shape, on_platform, last=None, timed_out=False):
         "timed_out": timed_out,
     }
     if last is not None:
-        true[f"after_{last}"] = True
-    return np.array([1.0 if true.get(a) else -1.0 for a in ATOMS], np.float32)
+        beliefs[f"after_{last}"] = True
+    return np.array([1.0 if beliefs.get(atom) else -1.0 for atom in ATOMS], np.float32)
 
 
 def available(atoms):
-    true = dict(zip(ATOMS, np.asarray(atoms) > 0))
-    return np.array([s not in NEEDS or any(true[a] for a in NEEDS[s]) for s in SKILLS])
+    beliefs = dict(zip(ATOMS, np.asarray(atoms) > 0))
+    return np.array([
+        skill not in NEEDS or any(beliefs[atom] for atom in NEEDS[skill])
+        for skill in SKILLS
+    ])
 
 
 def hazard_ids(graph):
-    return {n.id for n in graph.nodes if n.existence >= 0.5 and label(n) in GROUPS["danger"]
-            and can_locate(n, "danger")}
+    return {
+        node.id for node in graph.nodes
+        if node.existence >= 0.5 and label(node) in GROUPS["danger"] and can_locate(node, "danger")
+    }
 
 
 def goals_only(graph):
@@ -135,7 +145,7 @@ class DecisionEnv(SkillEnv):
             raise RuntimeError("reset the decision environment before running another skill")
         name = SKILLS[skill]
         call = SkillExecution(name, self.policies[name])
-        known = hazard_ids(self.state["graph"]) if name in INTERRUPTIBLE else None
+        known_hazards = hazard_ids(self.state["graph"]) if name in INTERRUPTIBLE else None
         feedback = -DECISION_COST
         reward = 0.0
         while True:
@@ -145,7 +155,7 @@ class DecisionEnv(SkillEnv):
                 self.state["image"],
                 reward=reward,
                 terminal=self.state["terminal"],
-                interrupt=self._interrupt(known),
+                interrupt=self._interrupt(known_hazards),
             )
             if move is None:
                 return self._finish(call, feedback)
@@ -172,13 +182,25 @@ class DecisionEnv(SkillEnv):
 
 def play(env, arena, choose, learn=None):
     atoms, mask = env.reset(arena)
-    total, trace, over = 0.0, [], False
-    while not over:
+    trace = []
+    total = 0.0
+    steps = 0
+    while True:
         skill = choose(atoms, mask)
-        next_atoms, next_mask, feedback, over, info = env.run(skill)
+        next_atoms, next_mask, feedback, done, info = env.run(skill)
         if learn:
-            learn(atoms, skill, feedback, over, info["duration"])
+            learn(atoms, skill, feedback, done, info["duration"])
         trace.append({**info, "atoms": atoms, "mask": mask, "feedback": feedback})
-        atoms, mask, total = next_atoms, next_mask, total + feedback
-    return {"solved": info["solved"], "collected": info["collected"], "return": total, "trace": trace,
-            "steps": sum(s["duration"] for s in trace), "family": arena["family"]}
+        total += feedback
+        steps += info["duration"]
+        if done:
+            break
+        atoms, mask = next_atoms, next_mask
+    return {
+        "solved": info["solved"],
+        "collected": info["collected"],
+        "return": total,
+        "trace": trace,
+        "steps": steps,
+        "family": arena["family"],
+    }

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
+from collections import Counter, defaultdict
 from typing import Any
 
+from perception.boxes import iou
 from perception.detection.config import DetectorConfig
 
 
@@ -25,55 +27,10 @@ def evaluate_predictions(
         for prediction in predictions_by_image.get(image, []):
             predictions.append({**prediction, "image": image, "matched": False})
 
-    for image in {item["image"] for item in ground_truths + predictions}:
-        gt_indices = [
-            i for i, item in enumerate(ground_truths) if item["image"] == image
-        ]
-        pred_indices = [
-            i for i, item in enumerate(predictions) if item["image"] == image
-        ]
-        pairs = sorted(
-            (
-                _box_iou(predictions[p]["bbox"], _metadata_box(ground_truths[g])),
-                p,
-                g,
-            )
-            for p in pred_indices
-            for g in gt_indices
-            if predictions[p]["class_id"] == ground_truths[g]["class_id"]
-        )
-        for iou, pred_index, gt_index in reversed(pairs):
-            if iou < config.match_iou:
-                break
-            if predictions[pred_index]["matched"] or ground_truths[gt_index]["matched"]:
-                continue
-            predictions[pred_index]["matched"] = True
-            ground_truths[gt_index]["matched"] = True
-
-    per_class: dict[str, dict[str, int | float | None]] = {}
-    for class_id, class_name in enumerate(class_names):
-        truth = [item for item in ground_truths if item["class_id"] == class_id]
-        predicted = [item for item in predictions if item["class_id"] == class_id]
-        true_positive = sum(bool(item["matched"]) for item in predicted)
-        false_positive = len(predicted) - true_positive
-        false_negative = len(truth) - sum(bool(item["matched"]) for item in truth)
-        per_class[class_name] = {
-            "true_positives": true_positive,
-            "false_positives": false_positive,
-            "false_negatives": false_negative,
-            "precision": _ratio(true_positive, true_positive + false_positive),
-            "recall": _ratio(true_positive, true_positive + false_negative),
-        }
-
-    crowded_keys = {
-        (item["image"], item["class_id"])
-        for item in ground_truths
-        if sum(
-            other["image"] == item["image"] and other["class_id"] == item["class_id"]
-            for other in ground_truths
-        )
-        > 1
-    }
+    confusion = _match_detections(ground_truths, predictions, class_names, config.match_iou)
+    per_class = _class_metrics(ground_truths, predictions, class_names)
+    counts = Counter((item["image"], item["class_id"]) for item in ground_truths)
+    crowded = [item for item in ground_truths if counts[item["image"], item["class_id"]] > 1]
     small = [
         item
         for item in ground_truths
@@ -101,13 +58,7 @@ def evaluate_predictions(
         "recall_by_occlusion_level": _fraction_recall(
             ground_truths, "occlusion_fraction"
         ),
-        "crowded_same_class_recall": _recall(
-            [
-                item
-                for item in ground_truths
-                if (item["image"], item["class_id"]) in crowded_keys
-            ]
-        ),
+        "crowded_same_class_recall": _recall(crowded),
         "calibration": calibration,
     }
     false_positives = [
@@ -119,9 +70,7 @@ def evaluate_predictions(
     errors: dict[str, list[dict[str, Any]] | dict[str, Any]] = {
         "false_positives": false_positives,
         "false_negatives": false_negatives,
-        "class_confusion": _confusion(
-            ground_truths, predictions, class_names, config.match_iou
-        ),
+        "class_confusion": confusion,
         "transparent_object_failures": [
             item
             for item in false_negatives + false_positives
@@ -163,15 +112,10 @@ def _fraction_recall(
     ]
     output = []
     for label, lower, upper in buckets:
-        selected = [
-            item
-            for item in items
-            if (
-                item.get(field) is None
-                if lower is None
-                else item.get(field) is not None and lower <= item[field] < upper
-            )
-        ]
+        if lower is None:
+            selected = [item for item in items if item.get(field) is None]
+        else:
+            selected = [item for item in items if item.get(field) is not None and lower <= item[field] < upper]
         output.append({"bucket": label, **_recall(selected)})
     return output
 
@@ -226,60 +170,70 @@ def _calibration(predictions: list[dict[str, Any]], bins: int) -> dict[str, Any]
     }
 
 
-def _confusion(
-    truths: list[dict[str, Any]],
-    predictions: list[dict[str, Any]],
-    class_names: list[str],
-    threshold: float,
-) -> dict[str, Any]:
+def _class_metrics(ground_truths, predictions, class_names):
+    per_class: dict[str, dict[str, int | float | None]] = {}
+    for class_id, class_name in enumerate(class_names):
+        truth = [item for item in ground_truths if item["class_id"] == class_id]
+        predicted = [item for item in predictions if item["class_id"] == class_id]
+        true_positive = sum(bool(item["matched"]) for item in predicted)
+        false_positive = len(predicted) - true_positive
+        false_negative = len(truth) - sum(bool(item["matched"]) for item in truth)
+        per_class[class_name] = {
+            "true_positives": true_positive,
+            "false_positives": false_positive,
+            "false_negatives": false_negative,
+            "precision": _ratio(true_positive, true_positive + false_positive),
+            "recall": _ratio(true_positive, true_positive + false_negative),
+        }
+    return per_class
+
+
+def _match_detections(truths, predictions, class_names, threshold):
     labels = [*class_names, "__background__", "__missed__"]
-    matrix = {truth: {predicted: 0 for predicted in labels} for truth in labels}
-    used_truth: set[int] = set()
-    used_prediction: set[int] = set()
-    pairs = sorted(
-        (
-            _box_iou(prediction["bbox"], _metadata_box(truth)),
-            pred_index,
-            truth_index,
+    matrix = {label: dict.fromkeys(labels, 0) for label in labels}
+    truths_by_image = defaultdict(list)
+    predictions_by_image = defaultdict(list)
+    for truth in truths:
+        truths_by_image[truth["image"]].append(truth)
+    for prediction in predictions:
+        predictions_by_image[prediction["image"]].append(prediction)
+
+    for image in truths_by_image.keys() | predictions_by_image.keys():
+        actual = truths_by_image[image]
+        detected = predictions_by_image[image]
+        # Higher indices win equal overlaps, as in the original evaluation reports.
+        pairs = sorted(
+            (iou(pred["bbox"], _metadata_box(truth)), pred_idx, truth_idx)
+            for pred_idx, pred in enumerate(detected)
+            for truth_idx, truth in enumerate(actual)
         )
-        for pred_index, prediction in enumerate(predictions)
-        for truth_index, truth in enumerate(truths)
-        if prediction["image"] == truth["image"]
-    )
-    for iou, pred_index, truth_index in reversed(pairs):
-        if iou < threshold:
-            break
-        if pred_index in used_prediction or truth_index in used_truth:
-            continue
-        used_prediction.add(pred_index)
-        used_truth.add(truth_index)
-        matrix[truths[truth_index]["class_name"]][
-            predictions[pred_index]["class_name"]
-        ] += 1
-    for index, truth in enumerate(truths):
-        if index not in used_truth:
-            matrix[truth["class_name"]]["__missed__"] += 1
-    for index, prediction in enumerate(predictions):
-        if index not in used_prediction:
-            matrix["__background__"][prediction["class_name"]] += 1
+        # Confusion counts misclassified matches. Precision and recall require the same class.
+        used_predictions = set()
+        used_truths = set()
+        for overlap, pred_idx, truth_idx in reversed(pairs):
+            if overlap < threshold:
+                break
+            pred = detected[pred_idx]
+            truth = actual[truth_idx]
+            if pred_idx not in used_predictions and truth_idx not in used_truths:
+                used_predictions.add(pred_idx)
+                used_truths.add(truth_idx)
+                matrix[truth["class_name"]][pred["class_name"]] += 1
+            if pred["class_id"] == truth["class_id"] and not pred["matched"] and not truth["matched"]:
+                pred["matched"] = truth["matched"] = True
+
+        for index, truth in enumerate(actual):
+            if index not in used_truths:
+                matrix[truth["class_name"]]["__missed__"] += 1
+        for index, pred in enumerate(detected):
+            if index not in used_predictions:
+                matrix["__background__"][pred["class_name"]] += 1
     return {"labels": labels, "matrix": matrix}
 
 
 def _metadata_box(item: dict[str, Any]) -> list[float]:
     box = item["bounding_box"]
     return [box["x_min"], box["y_min"], box["x_max"], box["y_max"]]
-
-
-def _box_iou(left: list[float], right: list[float]) -> float:
-    x_min = max(left[0], right[0])
-    y_min = max(left[1], right[1])
-    x_max = min(left[2], right[2])
-    y_max = min(left[3], right[3])
-    intersection = max(0.0, x_max - x_min) * max(0.0, y_max - y_min)
-    left_area = max(0.0, left[2] - left[0]) * max(0.0, left[3] - left[1])
-    right_area = max(0.0, right[2] - right[0]) * max(0.0, right[3] - right[1])
-    union = left_area + right_area - intersection
-    return intersection / union if union else 0.0
 
 
 def _public_prediction(item: dict[str, Any]) -> dict[str, Any]:

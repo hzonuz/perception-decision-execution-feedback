@@ -4,6 +4,7 @@ import multiprocessing
 import random
 import time
 import traceback
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,8 @@ from decision.ndnf import NDNFPPO
 def _work(seed, launch, tasks, results):
     torch.set_num_threads(1)
     torch.manual_seed(seed)
-    rng, env, agent = random.Random(seed), None, None
+    rng = random.Random(seed)
+    env = agent = None
     for number, arena, weights, greedy in iter(tasks.get, None):
         try:
             if env is None:
@@ -29,15 +31,16 @@ def _work(seed, launch, tasks, results):
                 agent = NDNFPPO(len(ATOMS), len(SKILLS), len(weights["net"]["conj"]), 0, gamma=GAMMA)
             agent.load_state_dict(weights)
             agent.rollout, agent.episode = [], []
-            result = play(env, arena, lambda atoms, mask: agent.act(atoms, mask, greedy), None if greedy else agent.observe)
+            if greedy:
+                result = play(env, arena, lambda atoms, mask: agent.act(atoms, mask, greedy=True))
+            else:
+                result = play(env, arena, agent.act, agent.observe)
             results.put((number, result, agent.rollout, None))
         except Exception:
             results.put((number, None, [], traceback.format_exc()))
-            try:
-                if env is not None:
+            if env is not None:
+                with suppress(Exception):
                     env.close()
-            except Exception:
-                pass
             env = None
     if env:
         env.close()
@@ -65,13 +68,17 @@ class Simulators:
                 worker.terminate()
 
     def play(self, arenas, agent=None, greedy=False):
-        arenas, waiting, failures = iter(arenas), {}, 0
+        arenas = iter(arenas)
+        waiting = {}
+        failures = 0
 
         def send(arena):
             # A previous play() may still have results in the queue.
             number = next(self.job_ids)
             waiting[number] = arena
-            self.tasks.put((number, arena, None if agent is None else _plain(agent.state_dict()), greedy))
+            weights = None if agent is None else _snapshot_weights(agent.state_dict())
+            self.tasks.put((number, arena, weights, greedy))
+
         for arena in itertools.islice(arenas, self.n):
             send(arena)
         while waiting:
@@ -90,18 +97,26 @@ class Simulators:
                 send(arena)
 
 
-def _plain(state):
-    return {k: {n: t.clone() for n, t in v.items()} if isinstance(v, dict) else v for k, v in state.items()}
+def _snapshot_weights(state):
+    # The learner can update its tensors before the worker reads the queue.
+    snapshot = {}
+    for name, value in state.items():
+        if isinstance(value, dict):
+            value = {key: tensor.clone() for key, tensor in value.items()}
+        snapshot[name] = value
+    return snapshot
 
 
 def summary(results):
     families = {}
-    for r in results:
-        families.setdefault(r["family"], []).append(r["solved"])
-    return {"solved": float(np.mean([r["solved"] for r in results])),
-            "return": float(np.mean([r["return"] for r in results])),
-            "decisions": float(np.mean([len(r["trace"]) for r in results])),
-            "families": {f: float(np.mean(v)) for f, v in sorted(families.items())}}
+    for result in results:
+        families.setdefault(result["family"], []).append(result["solved"])
+    return {
+        "solved": float(np.mean([result["solved"] for result in results])),
+        "return": float(np.mean([result["return"] for result in results])),
+        "decisions": float(np.mean([len(result["trace"]) for result in results])),
+        "families": {name: float(np.mean(solved)) for name, solved in sorted(families.items())},
+    }
 
 
 def _training_arenas(arenas, rng):
@@ -121,11 +136,15 @@ def train(simulators, arenas, run, *, updates=100, n_conj=24, seed=0, report=pri
     torch.manual_seed(seed)
     rng = random.Random(seed)
     agent = NDNFPPO(len(ATOMS), len(SKILLS), n_conj, updates, gamma=GAMMA, **settings)
-    situations, recent, decisions, steps, started = {}, [], 0, 0, time.time()
+    situations = {}
+    recent = []
+    decisions = steps = 0
+    started = time.time()
 
     for _, result, transitions in simulators.play(_training_arenas(arenas, rng), agent):
         recent.append(result)
-        decisions, steps = decisions + len(result["trace"]), steps + result["steps"]
+        decisions += len(result["trace"])
+        steps += result["steps"]
         for decision in result["trace"]:
             key = tuple(map(int, decision["atoms"])), tuple(map(int, decision["mask"]))
             situations[key] = situations.get(key, 0) + 1
@@ -137,7 +156,7 @@ def train(simulators, arenas, run, *, updates=100, n_conj=24, seed=0, report=pri
         with open(run / "progress.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
         torch.save(agent.state_dict(), run / "policy.pt")
-        (run / "situations.json").write_text(json.dumps([[*k, n] for k, n in situations.items()]))
+        (run / "situations.json").write_text(json.dumps([[*key, count] for key, count in situations.items()]))
         report(f"update {agent.updates:3d}  decisions {decisions:6d}  solved {line['solved']:.2f}  return {line['return']:+.2f}  "
                f"entropy {line['entropy']:.2f}  delta {line['delta']:.2f}  {line['minutes']:.1f} min")
         recent = []

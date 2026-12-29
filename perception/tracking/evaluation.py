@@ -4,7 +4,8 @@ import statistics
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 
-from perception.privileged_capture.models import BoundingBox2D, CaptureFrame
+from perception.boxes import iou
+from perception.privileged_capture.models import CaptureFrame
 
 
 def identity_metrics(
@@ -24,37 +25,20 @@ def identity_metrics(
         truth = ground_truth.get(index)
         if truth is None:
             continue
-        alive = {t.id: t for t in frame}
-        seen = [t for t in frame if t.detector_id is not None]
-        objects = [
-            o
-            for o in truth.objects
-            if o.bounding_box is not None
-            and (o.visibility_fraction or 0.0) >= min_visibility
-        ]
+        alive = {track.id: track for track in frame}
+        objects = []
+        for obj in truth.objects:
+            box = obj.bounding_box
+            if box is not None and (obj.visibility_fraction or 0.0) >= min_visibility:
+                objects.append((obj.instance_id, (box.x_min, box.y_min, box.x_max, box.y_max)))
         visible_objects += len(objects)
         pairs = sorted(
-            (
-                (
-                    _iou(
-                        t.box,
-                        (
-                            o.bounding_box.x_min,
-                            o.bounding_box.y_min,
-                            o.bounding_box.x_max,
-                            o.bounding_box.y_max,
-                        ),
-                    ),
-                    t.id,
-                    o.instance_id,
-                )
-                for t in seen
-                for o in objects
-            ),
-            reverse=True,
+            (iou(track.box, box), track.id, instance)
+            for track in frame if track.detector_id is not None
+            for instance, box in objects
         )
         used_tracks, used_objects = set(), set()
-        for overlap, track_id, instance in pairs:
+        for overlap, track_id, instance in reversed(pairs):
             if overlap < min_iou or track_id in used_tracks or instance in used_objects:
                 continue
             used_tracks.add(track_id)
@@ -74,27 +58,18 @@ def identity_metrics(
                     ] += 1
             last[instance] = track_id
     kept = [i for i in ids if matches[i] >= min_matches]
-    counts = sorted(len(ids[i]) for i in kept)
+    counts = [len(ids[instance]) for instance in kept]
+    matched = sum(matches[instance] for instance in kept)
     return {
         "instances": len(kept),
-        "matched_observations": sum(matches[i] for i in kept),
+        "matched_observations": matched,
         "visible_observations": visible_objects,
         "id_switches": sum(causes.values()),
         "ids_per_instance_median": statistics.median(counts) if counts else None,
-        "ids_per_instance_max": counts[-1] if counts else None,
-        "matched_frames_per_id": (
-            sum(matches[i] for i in kept) / sum(counts) if counts else None
-        ),
+        "ids_per_instance_max": max(counts, default=None),
+        "matched_frames_per_id": matched / sum(counts) if counts else None,
         "switch_causes": dict(causes.most_common()),
         "per_instance": {
             i: {"ids": len(ids[i]), "matched_frames": matches[i]} for i in kept
         },
     }
-
-
-def _iou(a: BoundingBox2D, b: BoundingBox2D) -> float:
-    width = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-    height = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-    inter = width * height
-    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
-    return inter / union if union > 0 else 0.0

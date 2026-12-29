@@ -19,9 +19,15 @@ GROUPS = {
     "ramp": {"Ramp"},
     "any": None,  # whatever is most prominent
 }
+SLOT_FIELDS = ("seen", "x", "bottom", "width", "height")
+SLOT_SIZE = len(SLOT_FIELDS)
 MIN_RISE = 0.5  # units; ramps are 2 to 3 high
 REMEMBERED = ("occluded", "out_of_view", "unobservable")
 MIRRORED = {"left": "right", "right": "left", "forward_left": "forward_right", "forward_right": "forward_left"}
+
+
+def label(node):
+    return max(node.scores, key=node.scores.get, default=None)
 
 
 def can_locate(node, group):
@@ -38,7 +44,7 @@ def _slot_node(nodes, group, used, target_id):
             continue
         if target_id is not None and node.id != target_id:
             continue
-        if labels is not None and max(node.scores, key=node.scores.get, default=None) not in labels:
+        if labels is not None and label(node) not in labels:
             continue
         candidates.append(node)
     # A visible object outranks a remembered one, even if the latter looks closer.
@@ -47,36 +53,45 @@ def _slot_node(nodes, group, used, target_id):
 
 def observation(graph, image, slots, relations, turn, *, target_id=None):
     height, width = image.shape[:2]
-    out, used = [], set()
-    for i, group in enumerate(slots):
-        node = _slot_node(graph.nodes, group, used, target_id if i == 0 else None)
+    features = []
+    used_ids = set()
+    for index, group in enumerate(slots):
+        pinned_id = target_id if index == 0 else None
+        node = _slot_node(graph.nodes, group, used_ids, pinned_id)
         if node is None:
-            out.extend([0.0] * 5)
+            features.extend([0.0] * SLOT_SIZE)
             continue
-        used.add(node.id)
-        x0, y0, x1, y1 = node.box
-        out += [
+        used_ids.add(node.id)
+        left, top, right, bottom = node.box
+        features.extend([
             1.0 if node.visibility in VISIBLE else 0.5,
-            (x0 + x1) / width - 1.0,  # -1 left edge .. +1 right edge
-            y1 / height,
-            (x1 - x0) / width,
-            (y1 - y0) / height,
-        ]
+            (left + right) / width - 1.0,
+            bottom / height,
+            (right - left) / width,
+            (bottom - top) / height,
+        ])
+
     for predicate in relations:
-        out.append(max((r.probability for r in graph.relations if r.predicate == predicate), default=0.0))
+        scores = (edge.probability for edge in graph.relations if edge.predicate == predicate)
+        features.append(max(scores, default=0.0))
     if graph.agent is None or graph.agent.velocity is None:
         raise ValueError("skill policies require measured agent velocity")
     vx, vy, vz = graph.agent.velocity
-    out.extend((vx / 10, vy / 10, vz / 10))
+    features.extend((vx / 10, vy / 10, vz / 10))
     if turn is not None:
-        out.append(turn / 15)
-    return np.array(out, dtype=np.float32)
+        features.append(turn / 15)
+    return np.array(features, dtype=np.float32)
 
 
 def observation_names(task):
-    slots = [f"{group}{i}.{field}" for i, group in enumerate(task["slots"])
-             for field in ("seen", "x", "bottom", "width", "height")]
-    return slots + list(task["relations"]) + ["vx", "vy", "vz"] + ["turn"] * task["turn"]
+    names = []
+    for index, group in enumerate(task["slots"]):
+        names.extend(f"{group}{index}.{field}" for field in SLOT_FIELDS)
+    names.extend(task["relations"])
+    names.extend(("vx", "vy", "vz"))
+    if task["turn"]:
+        names.append("turn")
+    return names
 
 
 class SkillControl:
@@ -88,7 +103,9 @@ class SkillControl:
         self._reset_control()
 
     def _reset_control(self):
-        self.turn, self.flip, self.latched = 0, 0, None
+        self.turn = 0
+        self.flip = 0
+        self.latched = None
 
     def _encode(self, graph, image, target_id=None):
         task = self.task
@@ -96,11 +113,11 @@ class SkillControl:
                           self.turn if task["turn"] else None, target_id=target_id)
         self._canonical(obs)
         if task["latch"]:
-            args = obs[5 * len(task["slots"]):-self.tail]
+            relations = obs[SLOT_SIZE * len(task["slots"]):-self.tail]
             if self.latched is None:
-                self.latched = args.copy()
+                self.latched = relations.copy()
             else:
-                args[:] = self.latched
+                relations[:] = self.latched
         return obs
 
     def _move(self, action):
@@ -114,13 +131,15 @@ class SkillControl:
         return move
 
     def _canonical(self, obs):
-        key = self.task["mirror"]
-        if key is None:
+        mirror_slot = self.task["mirror"]
+        if mirror_slot is None:
             return obs
-        if self.flip == 0 and obs[5 * key] == 1:
-            self.flip = -1 if obs[5 * key + 1] < 0 else 1
+        offset = SLOT_SIZE * mirror_slot
+        if self.flip == 0 and obs[offset] == 1:
+            self.flip = -1 if obs[offset + 1] < 0 else 1
         if self.flip == -1:
-            obs[1:5 * len(self.task["slots"]):5] *= -1  # every slot's x
+            slot_end = SLOT_SIZE * len(self.task["slots"])
+            obs[1:slot_end:SLOT_SIZE] *= -1  # every slot's x
             obs[-self.tail] *= -1  # sideways velocity
             if self.task["turn"]:
                 obs[-1] *= -1
@@ -143,12 +162,13 @@ def load_policy(name, path=None):
         if path is None:
             raise FileNotFoundError(f"No policy.pt found under {folder}")
     path = Path(path)
+    features = observation_names(task)
     report = path.with_name("results.json")
     if report.exists():
         meta = json.loads(report.read_text())
         expected = {"task": name, "algorithm": task["algo"], "actions": list(task["actions"]),
-                    "observation": observation_names(task)}
-        if any(meta.get(k, v) != v for k, v in expected.items()):
+                    "observation": features}
+        if any(meta.get(key, value) != value for key, value in expected.items()):
             raise ValueError(f"Checkpoint metadata does not match {name}: {report}")
     n_actions = len(task["actions"])
     if task["algo"] == "q":
@@ -156,7 +176,7 @@ def load_policy(name, path=None):
     else:
         learner = {"dqn": DQN, "ppo": PPO}[task["algo"]]
         with torch.random.fork_rng(devices=[]):
-            policy = learner(len(observation_names(task)), n_actions)
+            policy = learner(len(features), n_actions)
     policy.load_state_dict(torch.load(path, weights_only=True, map_location="cpu"))
     return policy
 
@@ -213,7 +233,7 @@ class SkillExecution(SkillControl):
         name = self.task["name"]
         if name == "rotate" and self.steps and centred(obs):
             return "centred"
-        if name == "explore" and self._previous is not None and self._previous[5] == obs[5] == 1:
+        if name == "explore" and self._previous is not None and self._previous[SLOT_SIZE] == obs[SLOT_SIZE] == 1:
             return "goal_visible"
         if name in ("interact", "balance", "avoid") and reward > 0.1:
             return "reward"

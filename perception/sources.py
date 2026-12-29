@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -7,8 +8,6 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-
-import json
 from perception.types import Agent, Frame
 
 FIXED_TIMESTEP_SECONDS = 0.02
@@ -27,57 +26,62 @@ def prerecorded_frames(
     if not paths:
         raise FileNotFoundError(f"no {sorted(IMAGE_SUFFIXES)} images in {directory}")
     episode_id = episode_id or directory.name
-    recorded = {}
-    if observations is not None:
-        with Path(observations).open(encoding="utf-8") as handle:
-            for line in handle:
-                if line.strip():
-                    item = json.loads(line)
-                    source = item.get("source", {})
-                    if (
-                        item.get("schema_version") != "1.0.0"
-                        or source.get("source") != "sensor"
-                        or source.get("privileged") is not False
-                    ):
-                        raise ValueError(
-                            "replay records require version-1 non-privileged sensor observations"
-                        )
-                    if item.get("rgb") is not None:
-                        key = Path(item["rgb"]["path"]).parts[-2:]
-                        if key in recorded:
-                            raise ValueError("duplicate replay observation")
-                        recorded[key] = item
+    recorded = _read_sensor_log(observations) if observations is not None else {}
     for index, path in enumerate(paths):
         with Image.open(path) as image:
             rgb = np.asarray(image.convert("RGB"))
-        item = recorded.get((directory.name, path.name))
-        if item is None:
+        record = recorded.get((directory.name, path.name))
+        if record is None:
             yield Frame(episode_id, index, index * frame_interval, rgb)
-        else:
-            stamp = item["stamp"]
-            raw_agent = item.get("agent")
+            continue
 
-            def vector(v):
-                return None if v is None else tuple(v[k] for k in ("x", "y", "z"))
+        stamp = record["stamp"]
+        agent = _recorded_agent(record.get("agent"))
+        if (record["rgb"]["height"], record["rgb"]["width"]) != rgb.shape[:2]:
+            raise ValueError("recorded image dimensions do not match RGB")
+        yield Frame(stamp["episode_id"], stamp["frame_index"], stamp["timestamp_seconds"], rgb, agent)
 
-            agent = None
-            if raw_agent is not None:
-                action = raw_agent.get("recent_action")
-                agent = Agent(
-                    vector(raw_agent.get("world_position")),
-                    vector(raw_agent.get("velocity")),
-                    None if action is None else (action["forward"], action["rotate"]),
-                    raw_agent.get("health"),
-                )
-            if (item["rgb"]["height"], item["rgb"]["width"]) != rgb.shape[:2]:
-                raise ValueError("recorded image dimensions do not match RGB")
-            yield Frame(
-                stamp["episode_id"],
-                stamp["frame_index"],
-                stamp["timestamp_seconds"],
-                rgb,
-                agent,
-            )
+
+def _read_sensor_log(path):
+    recorded = {}
+    with Path(path).open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            source = record.get("source", {})
+            if (
+                record.get("schema_version") != "1.0.0"
+                or source.get("source") != "sensor"
+                or source.get("privileged") is not False
+            ):
+                raise ValueError("replay records require version-1 non-privileged sensor observations")
+            if record.get("rgb") is None:
+                continue
+            key = Path(record["rgb"]["path"]).parts[-2:]
+            if key in recorded:
+                raise ValueError("duplicate replay observation")
+            recorded[key] = record
+    return recorded
+
+
+def _recorded_agent(data):
+    if data is None:
+        return None
+
+    def vector(name):
+        value = data.get(name)
+        if value is None:
+            return None
+        return value["x"], value["y"], value["z"]
+
+    action = data.get("recent_action")
+    return Agent(
+        vector("world_position"),
+        vector("velocity"),
+        None if action is None else (action["forward"], action["rotate"]),
+        data.get("health"),
+    )
 
 
 def live_frames(

@@ -17,15 +17,20 @@ class Rules:
     masked: bool = False
 
     def fires(self, x, mask):
-        true = np.asarray(x) > 0
-        # An empty conjunction is false in the thresholded network.
-        conj = {j: np.logical_and.reduce([true[:, i] == sign for i, sign in body]) if body else np.zeros(len(true), bool)
-                for j, body in self.conj.items()}
-        out = np.zeros((len(true), self.n_actions), bool)
+        beliefs = np.asarray(x) > 0
+        conjunctions = {}
+        for index, body in self.conj.items():
+            # An empty conjunction is false in the thresholded network.
+            matches = np.full(len(beliefs), bool(body))
+            for atom, positive in body:
+                matches &= beliefs[:, atom] == positive
+            conjunctions[index] = matches
+
+        actions = np.zeros((len(beliefs), self.n_actions), bool)
         for action, clauses in self.disj.items():
-            for j, sign in clauses:
-                out[:, action] |= conj[j] == sign
-        return out & np.asarray(mask, bool)
+            for index, positive in clauses:
+                actions[:, action] |= conjunctions[index] == positive
+        return actions & np.asarray(mask, bool)
 
     def text(self, atoms, actions):
         def literal(i, sign):
@@ -145,28 +150,40 @@ def stochastic(net, x, mask=None, tolerance=1e-3, atoms=None, actions=None):
     net = min((_threshold(net, tau, False) for tau in _taus(net, False)), key=shift)
     allowed = max(tolerance, shift(net))
     _prune(net, lambda n: shift(n) <= allowed)
-    on = net.conjunctions(x) > 0
-    # Identical truth columns need only one predicate in the exported program.
-    patterns = {}
-    for j in (net.disj != 0).any(0).nonzero().flatten().tolist():
-        column = on[:, j]
-        if column.any() and not column.all():
-            patterns.setdefault(tuple(column.tolist()), j)
-    used = list(patterns.values())
     atoms = atoms or [f"a_{i}" for i in range(net.conj.shape[1])]
-    actions = actions or [str(a) for a in range(len(net.disj))]
+    actions = actions or [str(i) for i in range(len(net.disj))]
+    text = _probability_rules(net, x, mask, atoms, actions)
+    return text, net, shift(net)
+
+
+def _probability_rules(net, x, mask, atoms, actions):
+    active = net.conjunctions(x) > 0
+    patterns = {}
+    for index in net.disj.any(dim=0).nonzero().flatten().tolist():
+        column = active[:, index]
+        if column.any() and not column.all():
+            patterns.setdefault(tuple(column.tolist()), index)
+    used = list(patterns.values())
+
+    def literal(name, positive):
+        return name if positive else "\\+" + name
+
     lines = []
-    for j in used:
-        body = [("" if net.conj[j, i] > 0 else "\\+") + atoms[i] for i in net.conj[j].nonzero()[:, 0].tolist()]
-        lines.append(f"conj_{j} :- {', '.join(body)}.")
+    for index in used:
+        body = [literal(atoms[atom], sign) for atom, sign in _literals(net.conj[index])]
+        lines.append(f"conj_{index} :- {', '.join(body)}.")
+
     masked = not bool(mask.all())
-    seen = {}
-    for c, m, p in zip(on[:, used], mask, policy(net(x), mask)):
-        seen.setdefault((tuple(c.tolist()), tuple(m.tolist())), p)
-    for (c, m), p in seen.items():
-        head = _probability_head(actions, p, m)
-        body = [("" if on else "\\+") + f"conj_{j}" for j, on in zip(used, c)]
+    seen = set()
+    probabilities = policy(net(x), mask)
+    for values, allowed, distribution in zip(active[:, used].tolist(), mask.tolist(), probabilities):
+        key = tuple(values), tuple(allowed)
+        if key in seen:
+            continue
+        seen.add(key)
+        head = _probability_head(actions, distribution, allowed)
+        body = [literal(f"conj_{index}", value) for index, value in zip(used, values)]
         if masked:
-            body += [("" if ok else "\\+") + f"available({a})" for a, ok in zip(actions, m)]
+            body.extend(literal(f"available({name})", ok) for name, ok in zip(actions, allowed))
         lines.append(f"{head} :- {', '.join(body) or 'true'}.")
-    return "\n".join(lines), net, shift(net)
+    return "\n".join(lines)

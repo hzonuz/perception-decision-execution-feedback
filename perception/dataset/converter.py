@@ -52,12 +52,11 @@ def build_dataset(
         class_ids,
     )
     split_by_group = _split_groups(samples, config)
-    split_by_sample = {
-        (sample.frame.episode_id, sample.frame.stamp.frame_index): split
-        for group, split in split_by_group.items()
-        for sample in samples
-        if _group_value(sample, config.group_by) == group
-    }
+    split_by_sample = {}
+    for sample in samples:
+        key = (sample.frame.episode_id, sample.frame.stamp.frame_index)
+        group = _group_value(sample, config.group_by)
+        split_by_sample[key] = split_by_group[group]
     check_sequences(samples, issues)
     check_split_integrity(samples, split_by_sample, issues)
 

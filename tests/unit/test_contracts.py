@@ -87,6 +87,18 @@ class PrivilegeBoundaryTests(unittest.TestCase):
 
 
 class GraphValidationTests(unittest.TestCase):
+    def test_optional_fields_preserve_defaults_and_required_nullable_fields(self):
+        data = capture_dict(make_oracle_ssg().objects[0])
+        data.pop("attributes")
+        data.pop("uncertainty")
+        data["detector_id"] = None
+        node = _ObjectNode(data)
+        self.assertEqual(node.attributes, ())
+        self.assertIsNone(node.uncertainty)
+        del data["detector_id"]
+        with self.assertRaisesRegex(ValueError, "missing fields.*detector_id"):
+            _ObjectNode(data)
+
     def test_dangling_relation_is_rejected(self) -> None:
         graph = make_oracle_ssg()
         relation_data = capture_dict(graph.relations[0])

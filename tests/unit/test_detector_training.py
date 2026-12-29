@@ -6,8 +6,8 @@ from perception.detection import DetectorConfig, evaluate_predictions
 
 
 class DetectorTrainingTests(unittest.TestCase):
-    def test_metadata_metrics_without_model_download(self) -> None:
-        config = DetectorConfig(
+    def setUp(self):
+        self.config = DetectorConfig(
             data="data.yaml",
             model="yolo26n-seg.yaml",
             pretrained_checkpoint=None,
@@ -28,6 +28,24 @@ class DetectorTrainingTests(unittest.TestCase):
             calibration_bins=5,
             augmentation={},
         )
+
+    def test_tied_boxes_keep_class_matching_separate_from_confusion(self):
+        box = dict(x_min=0, y_min=0, x_max=8, y_max=8, image_width=16, image_height=16)
+        truth = dict(class_id=0, class_name="goal", bounding_box=box)
+        predictions = [
+            dict(class_id=0, class_name="goal", confidence=0.8, bbox=[0, 0, 8, 8]),
+            dict(class_id=1, class_name="wall", confidence=0.8, bbox=[0, 0, 8, 8]),
+        ]
+        metrics, errors = evaluate_predictions(
+            [{"image": "frame", "objects": [truth]}], {"frame": predictions}, ["goal", "wall"], self.config
+        )
+        self.assertEqual(metrics["per_class"]["goal"]["recall"], 1)
+        self.assertEqual(errors["false_positives"][0]["class_name"], "wall")
+        matrix = errors["class_confusion"]["matrix"]
+        self.assertEqual(matrix["goal"]["wall"], 1)
+        self.assertEqual(matrix["__background__"]["goal"], 1)
+
+    def test_metadata_metrics_without_model_download(self) -> None:
         metadata = [
             {
                 "image": "images/test/frame.png",
@@ -63,7 +81,7 @@ class DetectorTrainingTests(unittest.TestCase):
             ]
         }
         metrics, errors = evaluate_predictions(
-            metadata, predictions, ["positive_goal"], config
+            metadata, predictions, ["positive_goal"], self.config
         )
         self.assertEqual(metrics["per_class"]["positive_goal"]["recall"], 1.0)
         self.assertEqual(metrics["recall_by_visibility_fraction"][3]["recall"], 1.0)
@@ -72,27 +90,6 @@ class DetectorTrainingTests(unittest.TestCase):
         self.assertEqual(errors["false_negatives"], [])
 
     def test_unknown_visibility_lands_in_the_unknown_bucket(self) -> None:
-        config = DetectorConfig(
-            data="data.yaml",
-            model="yolo26n-seg.yaml",
-            pretrained_checkpoint=None,
-            resume_checkpoint=None,
-            output_root="runs",
-            experiment_name="test",
-            seed=7,
-            epochs=1,
-            image_size=64,
-            batch_size=1,
-            workers=0,
-            device="cpu",
-            confidence_threshold=0.25,
-            nms_iou=0.7,
-            match_iou=0.5,
-            small_area_fraction=0.1,
-            distant_depth_threshold=10.0,
-            calibration_bins=5,
-            augmentation={},
-        )
         metadata = [
             {
                 "image": "images/test/frame.png",
@@ -117,7 +114,7 @@ class DetectorTrainingTests(unittest.TestCase):
             }
         ]
 
-        metrics, _ = evaluate_predictions(metadata, {}, ["positive_goal"], config)
+        metrics, _ = evaluate_predictions(metadata, {}, ["positive_goal"], self.config)
 
         buckets = {
             item["bucket"]: item for item in metrics["recall_by_visibility_fraction"]
@@ -127,27 +124,6 @@ class DetectorTrainingTests(unittest.TestCase):
         self.assertIsNone(buckets["0.00-0.25"]["recall"])
 
     def test_recall_by_exact_class_exposes_a_starved_sibling_a_merged_class_hides(self) -> None:
-        config = DetectorConfig(
-            data="data.yaml",
-            model="yolo26n-seg.yaml",
-            pretrained_checkpoint=None,
-            resume_checkpoint=None,
-            output_root="runs",
-            experiment_name="test",
-            seed=7,
-            epochs=1,
-            image_size=64,
-            batch_size=1,
-            workers=0,
-            device="cpu",
-            confidence_threshold=0.25,
-            nms_iou=0.7,
-            match_iou=0.5,
-            small_area_fraction=0.1,
-            distant_depth_threshold=10.0,
-            calibration_bins=5,
-            augmentation={},
-        )
 
         def merged_object(instance_id: str, exact_class: str, x_min: float) -> dict:
             return {
@@ -186,7 +162,7 @@ class DetectorTrainingTests(unittest.TestCase):
             ]
         }
 
-        metrics, _ = evaluate_predictions(metadata, predictions, ["GoodGoalMulti"], config)
+        metrics, _ = evaluate_predictions(metadata, predictions, ["GoodGoalMulti"], self.config)
 
         self.assertEqual(metrics["per_class"]["GoodGoalMulti"]["recall"], 0.5)
         by_exact = metrics["recall_by_exact_class"]

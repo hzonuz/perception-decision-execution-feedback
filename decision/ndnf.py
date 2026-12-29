@@ -2,6 +2,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from skills.algos import clipped_policy_loss
+
 
 class NeuralDNFMT(nn.Module):
     def __init__(self, n_in, n_conj, n_out, delta=0.1):
@@ -54,28 +56,29 @@ class NDNFPPO:
         with torch.no_grad():
             x = torch.as_tensor(obs, dtype=torch.float32)
             available = np.ones(len(self.net.disj), bool) if mask is None else np.asarray(mask, bool)
-            p = policy(self.net(x), torch.as_tensor(available))
+            probabilities = policy(self.net(x), torch.as_tensor(available))
             if greedy:
-                return int(p.argmax())
-            action = int(torch.multinomial(p, 1))
+                return int(probabilities.argmax())
+            action = int(torch.multinomial(probabilities, 1))
             self._mask = available.copy()
-            self._last = (float(p[action].log()), float(self.critic(x)))
+            self._last = (float(probabilities[action].log()), float(self.critic(x)))
         return action
 
     def observe(self, obs, action, reward, done, duration=1):
         self.episode.append((obs, self._mask, action, reward, self.gamma ** duration, *self._last))
         if not done:
             return
+        transitions = []
         advantage, next_value = 0.0, 0.0
         for obs, mask, action, reward, discount, logp, value in reversed(self.episode):
             advantage = reward + discount * next_value - value + discount * self.lam * advantage
-            self.rollout.append((obs, mask, action, logp, advantage, advantage + value, value))
+            transitions.append((obs, mask, action, logp, advantage, advantage + value, value))
             next_value = value
         self.episode = []
-        self.add([])
+        self.add(transitions)
 
     def add(self, transitions):
-        self.rollout += transitions
+        self.rollout.extend(transitions)
         ready = len(self.rollout) >= self.n_steps and self.updates < self.total_updates
         if ready:
             self._update()
@@ -101,19 +104,22 @@ class NDNFPPO:
     def _loss(self, obs, mask, action, logp, adv, ret, old_v):
         conj = self.net.conjunctions(obs)
         raw = self.net.disjunctions(conj)
-        p = policy(raw, mask)
-        log_p = p.clamp_min(1e-8).log()
-        ratio = (log_p.gather(1, action[:, None])[:, 0] - logp).exp()
-        adv = (adv - adv.mean()) / (adv.std(correction=0) + 1e-8)
-        v = self.critic(obs)[:, 0]
-        clipped_v = old_v + (v - old_v).clamp(-self.clip, self.clip)
-        truth = nn.functional.logsigmoid(2 * raw), nn.functional.logsigmoid(-2 * raw)  # log (1 +- tanh) / 2
+        probabilities = policy(raw, mask)
+        log_probs = probabilities.clamp_min(1e-8).log()
+        chosen_log_probs = log_probs.gather(1, action[:, None])[:, 0]
+        ratio = (chosen_log_probs - logp).exp()
+        advantages = (adv - adv.mean()) / (adv.std(correction=0) + 1e-8)
+
+        values = self.critic(obs)[:, 0]
+        clipped_values = old_v + (values - old_v).clamp(-self.clip, self.clip)
+
+        log_true = nn.functional.logsigmoid(2 * raw)
+        log_false = nn.functional.logsigmoid(-2 * raw)
         parts = {
-            "policy": -torch.min(ratio * adv, ratio.clamp(1 - self.clip, 1 + self.clip) * adv).mean(),
-            "value": 0.5 * torch.max((v - ret) ** 2, (clipped_v - ret) ** 2).mean(),
-            "entropy": -(p * log_p).sum(1).mean(),
-            # The mutex loss only compares available actions.
-            "mutex": -((p * truth[0] + (1 - p) * truth[1]) * mask).sum(1).mean(),
+            "policy": clipped_policy_loss(ratio, advantages, self.clip),
+            "value": 0.5 * torch.max((values - ret) ** 2, (clipped_values - ret) ** 2).mean(),
+            "entropy": -(probabilities * log_probs).sum(1).mean(),
+            "mutex": -((probabilities * log_true + (1 - probabilities) * log_false) * mask).sum(1).mean(),
             "disj_reg": (self.net.disj * (6 - self.net.disj.abs())).abs().mean(),  # eq. 6
             "conj_reg": (1 - conj.abs()).mean(),  # eq. 7
         }

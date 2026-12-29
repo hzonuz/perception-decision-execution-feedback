@@ -29,9 +29,9 @@ class QTable:
         return int(np.random.choice(np.flatnonzero(q == q.max())))  # break ties at random
 
     def observe(self, obs, action, reward, obs2, done):
-        s, s2 = self.key(obs), self.key(obs2)
-        target = reward + (0.0 if done else self.gamma * self.q[s2].max())
-        self.q[s][action] += self.lr * (target - self.q[s][action])
+        state, next_state = self.key(obs), self.key(obs2)
+        target = reward + (0.0 if done else self.gamma * self.q[next_state].max())
+        self.q[state][action] += self.lr * (target - self.q[state][action])
         if done:
             self.eps = max(self.eps_min, self.eps * self.eps_decay)
 
@@ -71,13 +71,16 @@ class DQN:
         self.eps = max(self.eps_min, self.eps - self.eps_step)
         if len(self.buffer) < max(self.warmup, self.batch):
             return
-        s, a, r, s2, d = (torch.as_tensor(np.array(x), dtype=torch.float32)
-                          for x in zip(*random.sample(self.buffer, self.batch)))
-        q = self.net(s).gather(1, a.long()[:, None])[:, 0]
+        batch = random.sample(self.buffer, self.batch)
+        states, actions, rewards, next_states, terminals = (
+            torch.as_tensor(np.array(column), dtype=torch.float32) for column in zip(*batch)
+        )
+        predicted = self.net(states).gather(1, actions.long()[:, None])[:, 0]
         with torch.no_grad():
-            best = self.net(s2).argmax(1, keepdim=True)
-            target = r + self.gamma * (1 - d) * self.target(s2).gather(1, best)[:, 0]
-        loss = nn.functional.smooth_l1_loss(q, target)
+            best_actions = self.net(next_states).argmax(1, keepdim=True)
+            next_values = self.target(next_states).gather(1, best_actions)[:, 0]
+            target = rewards + self.gamma * (1 - terminals) * next_values
+        loss = nn.functional.smooth_l1_loss(predicted, target)
         self.opt.zero_grad()
         loss.backward()
         self.opt.step()
@@ -90,6 +93,12 @@ class DQN:
     def load_state_dict(self, state):
         self.net.load_state_dict(state)
         self.target.load_state_dict(state)
+
+
+def clipped_policy_loss(ratio, advantages, clip):
+    objective = ratio * advantages
+    clipped = ratio.clamp(1 - clip, 1 + clip) * advantages
+    return -torch.min(objective, clipped).mean()
 
 
 class PPO:
@@ -116,7 +125,6 @@ class PPO:
         self.episode.append((obs, action, reward, *self._last))
         if not done:
             return
-        # Episode over (a time-limit cut counts as terminal: the limit is part of each task).
         advantage, next_value = 0.0, 0.0
         for obs, action, reward, logp, value in reversed(self.episode):
             advantage = reward + self.gamma * next_value - value + self.gamma * self.lam * advantage
@@ -140,7 +148,7 @@ class PPO:
             for idx in torch.randperm(len(obs)).split(self.batch):
                 dist = torch.distributions.Categorical(logits=self.pi(obs[idx]))
                 ratio = (dist.log_prob(act[idx]) - logp[idx]).exp()
-                policy_loss = -torch.min(ratio * adv[idx], ratio.clamp(1 - self.clip, 1 + self.clip) * adv[idx]).mean()
+                policy_loss = clipped_policy_loss(ratio, adv[idx], self.clip)
                 value_loss = (self.v(obs[idx])[:, 0] - ret[idx]).pow(2).mean()
                 loss = policy_loss + 0.5 * value_loss - self.entropy * dist.entropy().mean()
                 self.opt.zero_grad()
