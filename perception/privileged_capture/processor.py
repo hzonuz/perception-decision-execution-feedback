@@ -390,10 +390,7 @@ def _relative_velocity(left: Vector3 | None, right: Vector3 | None) -> Vector3 |
 
 
 def _clamped_visibility(value: float | None) -> float | None:
-    # visible_pixels / amodal_pixels occasionally exceeds 1.0 in the raw capture: a rare mask
-    # colour collision or anti-aliasing edge in Unity's pixel count can inflate visible_pixels
-    # past the true amodal silhouette. The measurement is unreliable past the boundary; clamp
-    # rather than reject the object.
+    # Antialiased edges can push Unity’s visible pixel count above the silhouette area.
     if value is None:
         return None
     return max(0.0, min(1.0, value))

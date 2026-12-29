@@ -72,7 +72,6 @@ class DetectorTrainingTests(unittest.TestCase):
         self.assertEqual(errors["false_negatives"], [])
 
     def test_unknown_visibility_lands_in_the_unknown_bucket(self) -> None:
-        """Merged external labels carry explicit nulls; unknown must not crash or count as 0.0."""
         config = DetectorConfig(
             data="data.yaml",
             model="yolo26n-seg.yaml",
@@ -128,10 +127,6 @@ class DetectorTrainingTests(unittest.TestCase):
         self.assertIsNone(buckets["0.00-0.25"]["recall"])
 
     def test_recall_by_exact_class_exposes_a_starved_sibling_a_merged_class_hides(self) -> None:
-        """configs/ontology.json merges GoodGoalMulti/GoodGoalMultiBounce/GrowGoal/ShrinkGoal into
-        one detector class 'GoodGoalMulti' because they are pixel-identical. per_class recall for
-        that merged class can look perfect while one rare sibling is never actually found —
-        recall_by_exact_class is what catches that."""
         config = DetectorConfig(
             data="data.yaml",
             model="yolo26n-seg.yaml",

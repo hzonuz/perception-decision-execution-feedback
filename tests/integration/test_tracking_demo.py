@@ -1,5 +1,3 @@
-"""The trained checkpoint on a held-out recorded episode; no oracle input."""
-
 import itertools
 import time
 import unittest

@@ -33,12 +33,9 @@ class ClassSamplesTests(unittest.TestCase):
             output = Path(report["output"])
             for name in report["written"]:
                 self.assertTrue((output / f"{name}.png").is_file())
-            # Every semantic class in the tiny fixture arena is either written or reported
-            # missing — never silently dropped.
             self.assertEqual(set(report["written"]) & set(report["missing"]), set())
 
     def test_extreme_close_up_is_not_picked_over_a_clearly_visible_instance(self) -> None:
-        """A point-blank, frame-filling instance is the least recognizable view — must lose."""
         with tempfile.TemporaryDirectory() as temporary:
             dataset = Path(temporary)
             (dataset / "metadata").mkdir(parents=True)
@@ -90,9 +87,7 @@ class ClassSamplesTests(unittest.TestCase):
             report = build_class_samples(dataset, target_area_fraction=0.12)
 
             with Image.open(Path(report["output"]) / "GoodGoal.png") as sample:
-                # The close-up crop is the full 256x256 frame plus the banner; the clear-view
-                # crop is far smaller. Picking the close-up would make the sample at least
-                # as wide as the original frame.
+                # The close-up would span the entire 256 px frame.
                 self.assertLess(sample.width, 256)
 
     def test_contact_sheet_tiles_every_written_sample(self) -> None:

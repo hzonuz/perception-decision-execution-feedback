@@ -1,21 +1,3 @@
-"""
-Offline, simulation-appropriate geometric augmentation for a built YOLO dataset.
-
-Only transforms with a real camera-geometry counterpart in this simulator are applied: a
-horizontal mirror (a left-right flipped arena is an equally valid layout) and a zoom-crop (mimics
-standing at a different distance/framing, which happens continuously during real play). No
-photometric jitter — Unity renders every frame with fixed lighting and several semantic classes
-are defined by exact pixel color (see CLAUDE.md's ontology section); randomizing hue/brightness
-would fight that. Only the train split is touched; val/test are left untouched so evaluation
-numbers stay comparable to the unaugmented dataset.
-
-New images/labels are added into the existing `images/train/` and `labels/train/` directories
-(no separate copy of the dataset), and their metadata is appended to `metadata/train.jsonl`.
-`splits.json`/`statistics.json` are left as written by `build_dataset`/`merge_datasets` — they
-still describe the pre-augmentation frame counts; the report this function returns is the record
-of what augmentation added.
-"""
-
 from __future__ import annotations
 
 import json

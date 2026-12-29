@@ -75,3 +75,6 @@ perception_capture.json
 # Separate local Unity checkout and generated diagram preview
 /animal-ai-unity/
 /mermaid-diagram.png
+
+# Deterministic output of skills.tasks.make_arenas
+/skills/arenas/

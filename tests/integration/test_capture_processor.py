@@ -46,7 +46,6 @@ class CaptureProcessorIntegrationTests(unittest.TestCase):
             self.assertTrue(oracle.source.privileged)
 
     def test_out_of_range_visibility_fraction_is_clamped_not_rejected(self) -> None:
-        """A mask colour collision can push Unity's visible/amodal pixel ratio past 1.0."""
         with tempfile.TemporaryDirectory() as temporary:
             capture_root = Path(temporary)
             rgb_path = Path("rgb/capture-test") / "000000.png"

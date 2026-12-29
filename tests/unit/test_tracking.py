@@ -1,5 +1,3 @@
-"""Deterministic synthetic scenarios for the tracker (200x160 frames, 0.06 s per frame)."""
-
 from __future__ import annotations
 
 import unittest
@@ -35,7 +33,6 @@ def rect_mask(box):
 
 
 def detections(index, objects, episode="synthetic"):
-    """objects: (box, {label: score}) with masks drawn as the box; off-frame parts are clipped."""
     candidates = [(box, scores, rect_mask(box)) for box, scores in objects]
     return Frame(
         episode, index, index * DT, np.full((H, W, 3), 100, np.uint8)
@@ -269,8 +266,7 @@ class TrackerScenarioTests(unittest.TestCase):
 
 class TrackerBehaviourTests(unittest.TestCase):
     def test_camera_rotation_is_compensated_by_the_action_shift(self) -> None:
-        # two static same-class goals; the agent stands still, then abruptly turns left twice, so
-        # the scene jumps right 30 px/frame — constant-velocity prediction alone cannot see it coming
+        # Two left turns shift both stationary goals 30 px right per frame.
         offsets = [0, 0, 0, 30, 60]
         scenes = [[goal(10 + dx, 70), goal(40 + dx, 70)] for dx in offsets]
         pan = lambda i: (30.0, 0.0) if i >= 3 else (0.0, 0.0)
@@ -371,10 +367,6 @@ if __name__ == "__main__":
 
 
 class TrackingFixtureTests(unittest.TestCase):
-    """The JSON scenarios shown in notebooks/06_tracking.ipynb: expected state per track and frame
-    (V visible, p partial, O occluded, > out of view, ? lost, # unobservable, X terminated, . absent).
-    """
-
     EXPECTED = {
         "behind_wall": [
             "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVV",

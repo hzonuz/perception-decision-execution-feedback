@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _external_source(root: Path) -> None:
-    """A three-arena YOLO export: box-only labels plus one polygon label."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "data.yaml").write_text(
         "train: ../train/images\nnc: 2\nnames: ['GoodGoal', 'Wall']\n", encoding="utf-8"
@@ -88,14 +87,12 @@ class DatasetMergeTests(unittest.TestCase):
             external_records = [item for item in records if item["source"] == "ext"]
             self.assertEqual(len(external_records), 4)
 
-            # Both frames of arena-1 land in the same split, never straddling the boundary.
             arena_one = {
                 item["split"] for item in external_records if item["arena_id"] == "arena-1"
             }
             self.assertEqual(len(arena_one), 1)
 
-            # GoodGoal -> GoodGoal (semantic index 0), Wall (semantic index 10), and a box
-            # label becomes a four-corner polygon with eight coordinates.
+            # Box labels become polygons with four corners.
             box_record = next(
                 item for item in external_records if len(item["objects"]) == 2
             )
@@ -115,7 +112,6 @@ class DatasetMergeTests(unittest.TestCase):
             )
             self.assertEqual(len(label_line.split()), 9)
 
-            # The real polygon survives as a polygon.
             polygon_record = next(
                 item
                 for item in external_records
@@ -123,7 +119,6 @@ class DatasetMergeTests(unittest.TestCase):
             )
             self.assertEqual(polygon_record["objects"][0]["class_name"], "Wall")
 
-            # Capture frames keep their own metadata and provenance.
             capture_records = [item for item in records if item["source"] == "capture"]
             self.assertTrue(capture_records)
             self.assertTrue(

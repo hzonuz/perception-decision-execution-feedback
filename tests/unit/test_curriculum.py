@@ -29,9 +29,7 @@ COMPETITION = ROOT / "competition_configurations"
 
 
 class _ArenaLoader(yaml.SafeLoader):
-    """Animal-AI's YAML dialect uses tags the C# reader understands; map them to plain mappings."""
-
-
+    pass
 for tag in ("!ArenaConfig", "!Arena", "!Item", "!Vector3", "!RGB"):
     _ArenaLoader.add_constructor(
         tag, lambda loader, node: loader.construct_mapping(node, deep=True)
@@ -56,7 +54,6 @@ class CurriculumTests(unittest.TestCase):
         self.assertGreater(report["arenas"], 50)
 
     def test_unspawnable_classes_are_never_placed(self) -> None:
-        """A class the project cannot render or register would silently produce an empty arena."""
         classes = _exact_classes()
 
         counts = validate(build_curriculum(classes), classes)["instances_per_class"]
@@ -66,7 +63,6 @@ class CurriculumTests(unittest.TestCase):
             self.assertEqual(counts[name], 0, name)
 
     def test_task_arenas_alone_cover_every_spawnable_class(self) -> None:
-        """The 20 hand-designed arenas must spawn every usable object without the generated tiers."""
         classes = _exact_classes()
 
         tasks = [arena for arena in build_curriculum(classes) if arena.tier == "tasks"]
@@ -95,7 +91,6 @@ class CurriculumTests(unittest.TestCase):
             build_curriculum(classes - {"Ramp"})
 
     def test_infeasible_arena_is_rejected(self) -> None:
-        """Two solid objects in one spot means the second never spawns, so refuse to emit it."""
         classes = _exact_classes()
         arenas = build_curriculum(classes)
         broken = replace(
@@ -113,7 +108,6 @@ class CurriculumTests(unittest.TestCase):
             validate([broken], classes)
 
     def test_reward_inside_a_hazard_is_rejected(self) -> None:
-        """A goal standing in a DeathZone cannot be reached, so the arena teaches nothing."""
         arena = replace(
             build_curriculum(_exact_classes())[0],
             items=(
@@ -134,12 +128,10 @@ class CurriculumTests(unittest.TestCase):
         self.assertEqual(indices, list(range(len(indices))))
         for arena in parsed["arenas"].values():
             names = [item["name"] for item in arena["items"]]
-            # Official arenas may omit the agent (Animal-AI then spawns it at random); what is
-            # never legal is spawning two of them.
+            # Animal-AI spawns an agent when the arena omits one.
             self.assertLessEqual(names.count("Agent"), 1)
 
     def test_no_empty_arena_survives_the_merge(self) -> None:
-        """An arena with nothing but the agent costs a capture episode and yields no labels."""
         parsed = yaml.load(_expected_sample(), Loader=_ArenaLoader)
 
         empty = [
@@ -151,7 +143,6 @@ class CurriculumTests(unittest.TestCase):
         self.assertEqual(empty, [])
 
     def test_no_goal_is_recoloured(self) -> None:
-        """Recolouring a goal makes GoodGoal and BadGoal visually identical in the labels."""
         goals = {
             "GoodGoal", "GoodGoalBounce", "GoodGoalMulti", "GoodGoalMultiBounce", "BadGoal",
             "BadGoalBounce", "BadGoalMulti", "DecoyGoal", "DecoyGoalBounce", "DecoyGoalMulti",
@@ -181,18 +172,11 @@ class CurriculumTests(unittest.TestCase):
                     self.assertIn(line.strip(), merged)
 
     def test_merged_config_has_no_tag_unity_would_reject(self) -> None:
-        """`colors` must hold !RGB and `positions`/`sizes` !Vector3.
-
-        YamlDotNet throws `InvalidCastException: Object must implement IConvertible` otherwise, and
-        one bad arena aborts the whole file — no arena builds, no agent spawns, and Unity reports
-        "Cameras not initialized properly".
-        """
         body = _expected_sample().splitlines()
 
         self.assertEqual(mistagged_fields(body), [])
 
     def test_official_arena_holding_only_unspawnable_objects_is_skipped(self) -> None:
-        """Such an arena would render blank, costing a capture episode for no annotations."""
         import tempfile
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -215,7 +199,6 @@ class CurriculumTests(unittest.TestCase):
         self.assertEqual(competition_blocks([broken]), [])
 
     def test_checked_in_unity_sample_matches_the_generator(self) -> None:
-        """`competition_sample.yaml` is generated; regenerate it instead of hand-editing."""
         self.assertEqual(SAMPLE.read_text(encoding="utf-8"), _expected_sample())
 
 

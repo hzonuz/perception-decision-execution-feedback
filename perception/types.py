@@ -1,9 +1,3 @@
-"""The runtime's data: pixels, detections, tracks, and scene graphs.
-
-Boxes are original-image xyxy pixels; vectors are tuples. None means unmeasured.
-Class scores retain unassigned probability as `unknown`, never as a guessed class.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field

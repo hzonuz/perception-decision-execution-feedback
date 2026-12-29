@@ -1,5 +1,3 @@
-"""Deterministic contract fixtures."""
-
 from perception.privileged_capture.models import (
     SCHEMA_VERSION,
     AgentNode,

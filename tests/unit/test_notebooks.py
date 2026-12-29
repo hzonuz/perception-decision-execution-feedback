@@ -13,8 +13,6 @@ _TRANSFORMER = TransformerManager()
 
 
 class NotebookTests(unittest.TestCase):
-    """The notebooks are the pipeline entry points; keep them loadable and parseable."""
-
     def test_notebooks_exist(self) -> None:
         self.assertEqual(
             [path.name for path in NOTEBOOKS],
@@ -36,8 +34,7 @@ class NotebookTests(unittest.TestCase):
                 if cell["cell_type"] == "code":
                     with self.subTest(notebook=path.name, cell=index):
                         source = "".join(cell["source"])
-                        # IPython magics (%autoreload, etc.) aren't valid Python syntax on their
-                        # own; transform_cell rewrites them the same way Jupyter does before running.
+                        # Expand IPython magics before parsing.
                         ast.parse(_TRANSFORMER.transform_cell(source))
 
 

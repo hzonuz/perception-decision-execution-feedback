@@ -1,5 +1,3 @@
-"""Reusable image overlays; experiment plots live in their notebooks."""
-
 import numpy as np
 from PIL import Image, ImageDraw
 from perception.drawing import colour_for, dashed_rectangle

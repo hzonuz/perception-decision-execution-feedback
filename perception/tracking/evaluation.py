@@ -1,13 +1,3 @@
-"""
-Offline identity evaluation of tracker output against capture instance IDs.
-
-Evaluation only: the capture frames it takes are privileged ground truth, so this module is never
-used on the runtime path. Each frame, tracks that were matched to a detection are paired greedily
-with ground-truth objects (IoU >= `min_iou`, visibility >= `min_visibility`). Per ground-truth
-instance it counts the distinct track IDs it received; an ID switch is a change of track ID
-between consecutive matches, classified by what happened to the previous track.
-"""
-
 from __future__ import annotations
 
 import statistics

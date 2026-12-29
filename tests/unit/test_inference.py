@@ -108,10 +108,17 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(frames[0].image.shape, (8, 8, 3))
         self.assertIsNone(frames[0].agent.action)
 
+    def test_live_parse_accepts_channel_first_camera(self):
+        from perception.sources import _parse_observation
+
+        camera = np.zeros((1, 3, 8, 6), np.float32)
+        camera[0, 0] = 1.0  # red channel
+        image, _ = _parse_observation([camera, np.zeros((1, 7), np.float32)], None)
+        self.assertEqual(image.shape, (8, 6, 3))
+        self.assertEqual(image[0, 0].tolist(), [255, 0, 0])
+
 
 class FakeEnv:
-    """Minimal ML-Agents surface: camera obs + 7-float vector obs, terminal after N steps."""
-
     behavior_specs = {"AnimalAI?team=0": None}
 
     def __init__(self, steps_until_terminal: int) -> None:

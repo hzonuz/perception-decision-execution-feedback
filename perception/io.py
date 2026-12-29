@@ -1,8 +1,3 @@
-"""Explicit version-2 runtime files. Arrays are PNGs beside their JSON record.
-
-Capture/oracle version-1 codecs belong to privileged_capture, never this module.
-"""
-
 from dataclasses import asdict
 import json
 import math

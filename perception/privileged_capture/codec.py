@@ -1,5 +1,3 @@
-"""Explicit readers for version-1 capture and oracle JSON; no runtime type reflection."""
-
 from dataclasses import asdict
 import json
 from pathlib import Path

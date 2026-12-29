@@ -1,5 +1,3 @@
-"""Data records for the existing Unity capture/oracle file formats only."""
-
 from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
@@ -135,8 +133,6 @@ class CategoricalDistribution:
 
 @dataclass(frozen=True, slots=True)
 class BernoulliBelief:
-    """A probability of true; ``None`` explicitly means unknown."""
-
     probability: float | None
     source: SourceMetadata
     uncertainty: Uncertainty | None = None

@@ -35,7 +35,6 @@ class YoloDetector:
         deterministic: bool = False,
         seed: int = 0,
     ) -> None:
-        import torch
         import ultralytics
         from ultralytics import YOLO
 
@@ -82,7 +81,6 @@ class YoloDetector:
 
 
 def detection_from_result(result: Any) -> list[Detection]:
-    """Convert Ultralytics outputs, preserving same-anchor grouping and mask ownership."""
     height, width = (int(value) for value in result.orig_shape)
     boxes = _numpy(result.boxes.xyxy) if result.boxes is not None else np.zeros((0, 4))
     confidences = _numpy(result.boxes.conf) if result.boxes is not None else np.zeros(0)
@@ -91,19 +89,7 @@ def detection_from_result(result: Any) -> list[Detection]:
         if result.boxes is not None
         else np.zeros(0, int)
     )
-    masks = None
-    if result.masks is not None and len(result.masks.data):
-        masks = _numpy(result.masks.data) > 0.5
-        if masks.shape[1:] != (
-            height,
-            width,
-        ):  # predicted without retina_masks: undo the letterbox
-
-            scaled = scale_masks(
-                torch.as_tensor(masks[None], dtype=torch.float32), (height, width)
-            )
-            masks = scaled[0].numpy() > 0.5
-
+    masks = _original_masks(result, height, width)
     grouped: dict[
         tuple[float, ...], tuple[tuple[float, ...], dict[str, float], np.ndarray | None]
     ] = {}
@@ -119,7 +105,19 @@ def detection_from_result(result: Any) -> list[Detection]:
     return build_detections(width, height, list(grouped.values()))
 
 
-def build_detections(width, height, candidates) -> list[Detection]:
+def _original_masks(result, height, width):
+    if result.masks is None or not len(result.masks.data):
+        return None
+    masks = _numpy(result.masks.data) > 0.5
+    if masks.shape[1:] == (height, width):
+        return masks
+
+    # Undo letterboxing for results produced without retina_masks.
+    batch = torch.as_tensor(masks[None], dtype=torch.float32)
+    return scale_masks(batch, (height, width))[0].numpy() > 0.5
+
+
+def _valid_candidates(width, height, candidates):
     kept = []
     for box, scores, mask in candidates:
         x0, x1 = (min(max(float(v), 0.0), width) for v in (box[0], box[2]))
@@ -131,7 +129,12 @@ def build_detections(width, height, candidates) -> list[Detection]:
             if mask is not None and mask.shape != (height, width):
                 raise ValueError("mask dimensions must match the image")
             kept.append(((x0, y0, x1, y1), scores, mask))
-    kept.sort(key=lambda item: -max(item[1].values()))
+    return sorted(kept, key=lambda item: -max(item[1].values()))
+
+
+def build_detections(width, height, candidates) -> list[Detection]:
+    kept = _valid_candidates(width, height, candidates)
+    # Paint the strongest candidate last so it owns every overlapping pixel.
     instance_map = np.zeros((height, width), np.uint16)
     for i in reversed(range(len(kept))):
         mask = kept[i][2]

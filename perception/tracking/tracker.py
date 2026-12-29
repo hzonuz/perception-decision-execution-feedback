@@ -1,36 +1,3 @@
-"""
-Multi-object tracker and temporal object memory over flat detection records.
-
-Per frame: predict every track with constant image-space velocity plus the caller's
-`camera_shift` (ego-motion: how static scene content moved in the image), associate greedily (1) by IoU
-with the predicted box, then (2) re-identify leftover detections against unmatched tracks by class
-similarity and distance to the last-seen or predicted box (sizes within `max_scale_change`), then
-decide each track's state. Both stages are class-gated: a detection of another class can only take
-over a track at `relabel_iou` overlap. An unmatched detection overlapping an assigned one that much
-is a duplicate and starts no track. Velocity is only measured between two un-truncated sightings.
-
-
-    matched                    VISIBLE, or PARTIALLY_VISIBLE when truncated by the frame edge or
-                               covered by a nearer detection (>= partial_coverage)
-    frame unobservable         UNOBSERVABLE: no miss counted, existence x unobservable_decay (1.0)
-    predicted mostly off-frame OUT_OF_VIEW, existence x out_of_view_decay; also when last seen cut
-                               by the frame edge (it most likely left through it)
-    covered by a nearer object OCCLUDED with `occluder_track_id`, existence x occluded_decay
-    large, in view, gone       TERMINATED after `termination_misses` frames, only for tracks whose
-                               class belief is mostly `terminable_classes` (e.g. goal collected)
-    otherwise                  LOST (unexplained miss), existence x lost_decay
-
-A miss never deletes a track by itself: it is archived only once existence < archive_existence
-after >= min_misses_to_archive consecutive observable misses. A match after any non-visible state
-is a REAPPEARED lifecycle event. Archived/terminated tracks are reported once more, then dropped.
-
-"Nearer" uses the ground-contact proxy: on a floor seen from an upright camera, a lower box bottom
-edge is closer. `relative_depth` reports that proxy, `1 - y_max / height` (0 = at the camera's feet,
-larger = farther); it is wrong for objects not resting on the floor. `image_velocity` has the given
-`camera_shift` removed; ego-motion that is not passed in (forward motion, uncalibrated turns) stays
-in it.
-"""
-
 from __future__ import annotations
 
 import json
@@ -49,24 +16,12 @@ _SEEN = VISIBLE
 @dataclass(frozen=True, slots=True)
 class TrackerConfig:
     min_iou: float
-    reid_distance: (
-        float  # in multiples of the track's largest observed box diagonal ...
-    )
-    reid_image_fraction: (
-        float  # ... or this fraction of the image width, whichever is larger
-    )
-    min_class_similarity: (
-        float  # both association stages; below it only relabel_iou can match
-    )
-    relabel_iou: (
-        float  # overlap at which a detection may re-label a track of another class
-    )
-    max_scale_change: (
-        float  # re-identification: max ratio between detection and track box sizes
-    )
-    initial_existence: (
-        float  # new track existence = initial_existence x detector confidence
-    )
+    reid_distance: float  # multiples of the largest observed box diagonal
+    reid_image_fraction: float  # minimum search radius as a fraction of image width
+    min_class_similarity: float
+    relabel_iou: float
+    max_scale_change: float
+    initial_existence: float
     hit_gain: float  # on a hit: p += (1 - p) x hit_gain x confidence
     occluded_decay: float
     out_of_view_decay: float
@@ -84,11 +39,8 @@ class TrackerConfig:
     termination_misses: int
     min_hits_to_terminate: int
     moving_speed_px_s: float
-    blackout_max_mean: (
-        float  # mean pixel value at or below which a frame is unobservable
-    )
-    # Image shift per rotate action, as a fraction of width. Calibration: 25.5 px of 256 on the
-    # curriculum captures (~0.145 s/frame). Re-measure if decision period or frame rate changes.
+    blackout_max_mean: float
+    # Calibrated at 25.5 px per turn on 256 px captures. Recheck if the decision period changes.
     rotation_shift_fraction: float
 
     @classmethod
@@ -152,7 +104,6 @@ class TrackerConfig:
 
 
 def collectable_classes(ontology: Ontology) -> frozenset[str]:
-    """Semantic classes with a `collectable` member: the ones that vanish when the agent takes them."""
     return frozenset(
         m.semantic_class
         for m in ontology.simulator_mappings
@@ -163,15 +114,12 @@ def collectable_classes(ontology: Ontology) -> frozenset[str]:
 def action_camera_shift(
     action: tuple[int | None, int | None] | None, width: int, config: TrackerConfig
 ) -> tuple[float, float]:
-    """Ego-motion from the agent's own last action (Animal-AI rotate: 1 = right, 2 = left).
-    Turning right moves the scene left. Unknown action = no shift."""
     rotate = None if action is None else action[1]
     step = config.rotation_shift_fraction * width
     return ({1: -step, 2: step}.get(rotate, 0.0), 0.0)
 
 
 def is_blackout(image: np.ndarray, config: TrackerConfig) -> bool:
-    """Animal-AI blackouts render the frame (near) black: nothing is observable, so nothing is missed."""
     return float(image.mean()) <= config.blackout_max_mean
 
 
@@ -204,13 +152,6 @@ class _Track:
 
 
 class Tracker:
-    """
-    Stateful across frames of one episode; a new `episode_id` starts a fresh set of IDs.
-
-    `terminable_classes` are the classes that can disappear for good when observed (see
-    `collectable_classes`); without them only `terminate()` ends a track.
-    """
-
     def __init__(
         self, config: TrackerConfig, ontology: Ontology | frozenset[str] = frozenset()
     ) -> None:
@@ -235,6 +176,7 @@ class Tracker:
         *,
         observable: bool | None = None,
         camera_shift: tuple[float, float] | None = None,
+        collected_classes: frozenset[str] = frozenset(),
     ) -> list[Track]:
         height, width = frame.image.shape[:2]
         if len({d.id for d in detections}) != len(detections):
@@ -332,6 +274,24 @@ class Tracker:
                 if track.track_id not in matched:
                     lifecycle[track.track_id] = "missed"
                     self._miss(track, objects, det_masks, owner, width, height)
+            if collected_classes:
+                # Only a missing goal can explain a pickup.
+                missing = [
+                    t for t in self._tracks.values()
+                    if t.track_id not in matched and t.labels
+                    and max(t.labels, key=t.labels.get) in collected_classes
+                ]
+                # Allow a goal to slip below the frame just before contact.
+                candidates = [
+                    t for t in missing
+                    if t.consecutive_misses == 1 or (
+                        t.consecutive_misses <= self.config.termination_misses
+                        and t.box[3] >= height - self.config.edge_margin_px
+                    )
+                ]
+                if candidates and not any(t.pending_termination for t in missing):
+                    nearest = max(candidates, key=lambda t: (t.box[3], t.last_seen))
+                    nearest.pending_termination = "collected"
         else:
             for track in self._tracks.values():
                 lifecycle[track.track_id] = "missed"
@@ -509,7 +469,7 @@ class Tracker:
                 if retained_cover > cover:
                     cover, occluder = retained_cover, retained.track_id
         area_fraction = _area(_xyxy(track.box)) / (width * height)
-        # Left through the edge it was cut by (e.g. the agent turned): gone from view, not lost.
+        # A clipped track can leave the frame without a detector miss.
         left_frame = _touches_edge(
             track.box, config.edge_margin_px, width, height
         ) and (track.consecutive_misses == 1 or track.state == "out_of_view")
@@ -623,8 +583,6 @@ class Tracker:
 
 
 def _greedy(pairs: list[tuple[float, int, str]]) -> dict[int, tuple[str, float]]:
-    # shortcut: greedy by score, not Hungarian; swap in scipy.optimize.linear_sum_assignment if
-    # dense crowds of same-class objects start trading IDs.
     matches: dict[int, tuple[str, float]] = {}
     used: set[str] = set()
     for score, det_index, track_id in sorted(pairs, key=lambda p: (-p[0], p[1], p[2])):
@@ -637,8 +595,6 @@ def _greedy(pairs: list[tuple[float, int, str]]) -> dict[int, tuple[str, float]]
 def _class_similarity(
     labels: dict[str, float], distribution: dict[str, float]
 ) -> float:
-    """Cosine similarity over known classes; 1.0 when either side has no class evidence (unknown
-    is not a contradiction)."""
     other = dict(distribution)
     norm = math.sqrt(
         sum(p * p for p in labels.values()) * sum(p * p for p in other.values())

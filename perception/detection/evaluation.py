@@ -143,15 +143,6 @@ def evaluate_predictions(
 def _recall_by_exact_class(
     ground_truths: list[dict[str, Any]],
 ) -> dict[str, dict[str, int | float | None]]:
-    """Recall keyed by the raw simulator class, independent of how classes are grouped for training.
-
-    When the ontology merges several exact classes into one detector-facing semantic class (e.g.
-    `GoodGoalMulti` covers GoodGoalMulti, GoodGoalMultiBounce, GrowGoal, and ShrinkGoal — pixel-
-    identical in a single frame, see `configs/ontology.json`), a prediction correctly labelled with
-    the merged class counts as a match for *any* member. `per_class` reports whether the merged
-    group is detected at all; this reports whether every member of the group is actually being
-    found, or whether the merge is quietly starving a rare sibling in favour of a common one.
-    """
     by_exact_class: dict[str, list[dict[str, Any]]] = {}
     for item in ground_truths:
         name = item.get("exact_simulator_class")

@@ -1,15 +1,3 @@
-"""Synthetic scene fixtures (`tests/fixtures/scenes/*.json`) -> detections -> tracks -> scene graphs.
-
-A scene is 256x256 with the Animal-AI horizon at row 128, so floor-contact distances are
-meaningful. Each object has keyframed xyxy boxes (linear in between, held after the last one;
-absent outside `from`..`until`), a class `label` and detector `score`. `occluded_by` clips the object's
-detection to the part not covered by that nearer object and drops it when fully hidden;
-`missing` lists [first, last] frame ranges where the detector misses the object (the frame is
-still observable); `unobservable` lists [first, last] frame ranges passed to the tracker as
-blackouts. Scene-graph fixtures live in `tests/fixtures/scenes/`, tracker-only scenarios in
-`tests/fixtures/tracking_scenes/`.
-"""
-
 from __future__ import annotations
 
 import json
@@ -52,7 +40,6 @@ def box_at(item: dict, frame: int) -> list[float] | None:
 
 
 def _visible_part(box, cover):
-    """`box` minus the horizontal span of `cover` (occluders here are taller than what they hide)."""
     if cover is None or cover[2] <= box[0] or cover[0] >= box[2]:
         return box
     left, right = [box[0], box[1], min(box[2], cover[0]), box[3]], [
@@ -66,7 +53,6 @@ def _visible_part(box, cover):
 
 
 def scene_image(scene: dict, index: int) -> np.ndarray:
-    """Filled keyframed boxes, farthest first; detector dropouts do not erase scene objects."""
     image = np.full((SIZE, SIZE, 3), (150, 170, 190), np.uint8)
     image[SIZE // 2 :] = (170, 160, 130)
     if any(a <= index <= b for a, b in scene.get("unobservable", [])):
@@ -83,7 +69,6 @@ def scene_image(scene: dict, index: int) -> np.ndarray:
 
 
 def scene_frames(scene: dict):
-    """Yields `(Detection, observable)` per frame."""
     blackout = [range(a, b + 1) for a, b in scene.get("unobservable", [])]
     for index in range(scene["frames"]):
         observable = not any(index in r for r in blackout)
@@ -112,7 +97,6 @@ def scene_frames(scene: dict):
 
 
 def run_tracking_scene(name: str):
-    """Returns (scene, track frames) for a `tests/fixtures/tracking_scenes/` scenario."""
     ontology = load_ontology(ROOT / "configs/ontology.json")
     tracker = Tracker(
         TrackerConfig.from_json_file(ROOT / "configs/tracker.json"),
@@ -126,7 +110,6 @@ def run_tracking_scene(name: str):
 
 
 def run_scene(name: str):
-    """Returns (scene, track frames, snapshots, builder) using the repository configs."""
     ontology = load_ontology(ROOT / "configs/ontology.json")
     tracker = Tracker(
         TrackerConfig.from_json_file(ROOT / "configs/tracker.json"),

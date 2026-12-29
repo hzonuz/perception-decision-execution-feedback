@@ -63,7 +63,6 @@ def boolean_field(value: dict[str, Any], name: str) -> bool:
 
 
 def sanitize(value: Any) -> Any:
-    """Make numpy/torch scalars and non-finite floats JSON-safe; non-finite becomes null."""
     if isinstance(value, dict):
         return {str(key): sanitize(item) for key, item in value.items()}
     if isinstance(value, list | tuple):

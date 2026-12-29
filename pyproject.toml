@@ -32,4 +32,4 @@ ml = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["perception*"]
+include = ["perception*", "skills", "decision"]

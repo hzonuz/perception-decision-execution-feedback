@@ -1,11 +1,3 @@
-"""
-Frame sources: prerecorded images for debugging, and the live Animal-AI observation stream.
-
-Timestamps are simulation time, not wall-clock, so runs are reproducible: Animal-AI's fixed
-timestep is 0.02 s (`ProjectSettings/TimeManager.asset`) and the agent decides every
-`decision_period` steps, so one observation is `0.02 * decision_period` seconds.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -131,6 +123,8 @@ def _parse_observation(
     obs: list[np.ndarray], action: np.ndarray | None
 ) -> tuple[np.ndarray, Agent]:
     camera, vector = obs[0][0], obs[-1][0]
+    if camera.ndim == 3 and camera.shape[0] == 3 and camera.shape[-1] != 3:
+        camera = np.moveaxis(camera, 0, -1)  # the Animal-AI build sends (3, H, W)
     if camera.ndim != 3 or camera.shape[-1] != 3:
         raise ValueError(
             f"expected an (H, W, 3) RGB camera observation, got {camera.shape}"

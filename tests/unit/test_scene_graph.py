@@ -34,7 +34,6 @@ FIXTURES = (
 
 
 def named(snapshots, scene):
-    """fixture object name -> node id, matched on the first frame each track appears."""
     out = {}
     for snapshot in snapshots:
         for node in snapshot.nodes:

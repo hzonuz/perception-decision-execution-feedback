@@ -1,25 +1,3 @@
-"""
-Relation calculations: calibrated geometry, temporal evidence, and task heuristics.
-
-Frames of reference. Image relations (`left_of`, `right_of`, `above`, `below`, `overlaps`, `on`,
-`occludes`) are egocentric, in the agent's current view, between *visible* nodes only. Metric
-relations (`near`, `far`, `adjacent`, `moving_toward`, `moving_away`) use a floor-contact distance:
-Animal-AI's camera has zero pitch at `camera_height`, so a box whose bottom edge sits `v - cy` rows
-below the horizon rests `z = camera_height * f / (v - cy)` ahead, `x = (u - cx) * z / f` to the side.
-Checked on the curriculum captures: median error <= 10% from 5 to 20 units, so every distance
-carries +-`depth_relative_error`. It is unknown (and the relation omitted) when the box bottom is
-cut by the frame or within `depth_min_rows_below_horizon` of the horizon, and it is wrong for
-objects not resting on the floor.
-
-Every relation is emitted only when it holds with probability >= `min_relation_probability`;
-nothing is ever asserted false, and a relation whose inputs are unknown is omitted. Probabilities
-multiply the endpoints' existence beliefs; heuristic ones also multiply the functional-type belief
-(collectable, harmful, barrier, support) derived from the node's class distribution.
-
-The engine is stateful only for temporal relations (distance history, what a node disappeared
-behind, when it was last seen) and resets on a new episode.
-"""
-
 from __future__ import annotations
 
 import json
@@ -72,17 +50,11 @@ class SceneGraphConfig:
     danger_type: str
     barrier_type: str
     support_type: str
-    on_subject_types: tuple[
-        str, ...
-    ]  # what can rest on a support (walls seen above walls are not "on")
+    on_subject_types: tuple[str, ...]
     min_known_class_mass: float
     min_relation_probability: float
-    relation_ttl_frames: dict[
-        str, int
-    ]  # frames a relation outlives its last evidence; "default"
-    stale_decay: (
-        float  # per stale frame; historical facts (last_seen_behind) do not decay
-    )
+    relation_ttl_frames: dict[str, int]
+    stale_decay: float  # Historical facts keep their original confidence.
     macro_every_frames: int
     history_length: int
 
@@ -322,8 +294,6 @@ def _pairwise(builder, context, visible, emit) -> None:
 
 
 def _on(builder, context, top: Node, base: Node, emit) -> None:
-    """`top` rests on `base`: its bottom edge sits in the upper band of `base`, it is centred over
-    it, sticks out above it, is narrower, and `base` can support things."""
     c = builder.config
     support = _belief(base, c.support_type)
     rests = max((_belief(top, t) or 0.0) for t in c.on_subject_types)
@@ -461,7 +431,6 @@ def _occlusion(builder, context, emit) -> None:
 
 
 def _front_cover(builder, node: Node, nodes) -> tuple[Node | None, float]:
-    """The visible node nearer than `node` (lower bottom edge) that covers most of its box."""
     best, best_cover = None, 0.0
     area = _area(node.box)
     for other in nodes:
@@ -512,7 +481,6 @@ def _temporal(builder, context, emit) -> None:
                 MEMORY,
                 value=state,
             )
-        # It just vanished *in view* (not by leaving the frame or a blackout): what was in front?
         if builder._was_visible.get(node.id) and state in (
             "occluded",
             "lost",
@@ -649,7 +617,6 @@ def ground_position(
 
 
 def _p_more(left: list[float], right: list[float]) -> tuple[float, float]:
-    """P(#left > #right), P(#right > #left) for independent Bernoulli goals (exact convolution)."""
     offset = len(right)
     dist = np.zeros(len(left) + len(right) + 1)
     dist[offset] = 1.0
@@ -661,7 +628,6 @@ def _p_more(left: list[float], right: list[float]) -> tuple[float, float]:
 
 
 def _prob_below(threshold: float, lo: float, hi: float) -> float:
-    """P(d < threshold) with d uniform on [lo, hi]."""
     if hi <= lo:
         return 1.0 if lo < threshold else 0.0
     return min(max((threshold - lo) / (hi - lo), 0.0), 1.0)

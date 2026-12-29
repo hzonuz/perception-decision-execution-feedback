@@ -1,16 +1,3 @@
-"""
-Generate Animal-AI arena configurations that cover the whole ontology.
-
-The captured dataset is class-imbalanced: goals and walls dominate, while ramps, tunnels, decoys,
-movable blocks, transparent walls, and the spawner/signboard family are rare or absent. These
-arenas exist to fix that — every exact simulator class appears at several distances, in confusable
-pairs, under occlusion, and in cluttered scenes.
-
-Output is the same YAML dialect as `competition_configurations/*.yml`: one `!ArenaConfig` document
-per file, plus a merged multi-arena file for Unity's `Resources/competition_sample.yaml`, which is
-what `AAI3EnvironmentManager.configFile` loads during capture.
-"""
-
 from __future__ import annotations
 
 import random
@@ -20,29 +7,11 @@ from pathlib import Path
 from typing import Any
 
 ARENA_SIZE = 40.0
-AGENT_START = (
-    20.0,
-    0.0,
-    4.0,
-)  # rotation 0 faces +z, so everything is placed ahead of the agent
+AGENT_START = (20.0, 0.0, 4.0)  # Heading zero faces +z.
 NEAR, MID, FAR = 11.0, 19.0, 30.0
 MIN_SEPARATION = 0.6  # metres of clear space required between two object bounding boxes
 
-# Classes the checked-in Unity project cannot actually spawn. Putting one of these in an arena
-# produces an object that is invisible, uncollidable, or missing altogether — which is how an
-# arena ends up looking empty. Verified against this checkout:
-#
-#   CylinderTunnel, CylinderTunnelTransparent
-#       Their mesh is `Assets/Materials/Prefabs/Cylinder.blend`. Unity can only import `.blend`
-#       files when Blender is installed locally, and it is not, so the mesh imports empty: the
-#       renderer has zero bounds, the MeshCollider has no geometry, and the capture records
-#       `dimensions: {0,0,0}` with no mask. Install Blender, reimport, and drop these two from
-#       this set to get tunnel data back.
-#   RampOld
-#       Not listed in `AAI3Arena.allPrefabs`, so `prefabs.GetList().Find(...)` returns null and
-#       the spawnable is skipped in silence. It also carries no `Prefab` component, so it would
-#       throw on `GetComponent<IPrefab>().SetColor(...)` if it were registered. `Ramp` is the
-#       supported prefab; AAI keeps this one only as legacy geometry.
+# Tunnel meshes need Blender at import time. RampOld has no registered prefab.
 UNSPAWNABLE_CLASSES = frozenset(
     {"CylinderTunnel", "CylinderTunnelTransparent", "RampOld"}
 )
@@ -435,9 +404,7 @@ def _tier_tasks() -> list[Arena]:
             "ramp-lookout",
             "climb to see over the walls before choosing",
             [
-                # The ramp abuts the platform without overlapping it: Animal-AI spawns items in
-                # order and refuses a spot already taken, so an overlapping platform would simply
-                # never appear.
+                # Unity skips the platform if its footprint overlaps the ramp.
                 _object("Ramp", ((20.0, 0.0, 12.2),), 1.6),
                 _wall(
                     ((20.0, 0.0, 21.0), (20.0, 0.0, 30.0)),
@@ -481,7 +448,6 @@ def _tier_tasks() -> list[Arena]:
 
 
 def _tier_solo(classes: list[str]) -> list[Arena]:
-    """One class per arena at three distances, so scale is learned without class confusion."""
     arenas = []
     for index, name in enumerate(classes):
         positions = ((20.0, 0.0, NEAR), (14.0, 0.0, MID), (26.0, 0.0, FAR))
@@ -503,7 +469,6 @@ def _tier_solo(classes: list[str]) -> list[Arena]:
 
 
 def _tier_pairs() -> list[Arena]:
-    """Classes that look alike, side by side, so the detector must separate them."""
     groups = [
         ("goal-vs-decoy", ("GoodGoal", "DecoyGoal", "GoodGoalMulti", "DecoyGoalMulti")),
         ("goal-vs-bad", ("GoodGoal", "BadGoal", "GoodGoalBounce", "BadGoalBounce")),
@@ -547,7 +512,6 @@ def _tier_pairs() -> list[Arena]:
 
 
 def _tier_occlusion() -> list[Arena]:
-    """Partial visibility: the case the visibility/occlusion slices in evaluation measure."""
     specifications = [
         (
             "transparent-in-front",
@@ -623,7 +587,6 @@ def _tier_occlusion() -> list[Arena]:
 
 
 def _tier_structures() -> list[Arena]:
-    """Scenes with vertical structure: ramps onto raised surfaces, corridors, hazard layouts."""
     specifications = [
         (
             "ramp-to-raised-wall",
@@ -727,7 +690,6 @@ def _tier_structures() -> list[Arena]:
 
 
 def _tier_clutter(classes: list[str], seed: int, count: int = 14) -> list[Arena]:
-    """Many classes per frame at mixed range — where small and distant objects come from."""
     generator = random.Random(seed)
     arenas = []
     for index in range(count):
@@ -737,9 +699,7 @@ def _tier_clutter(classes: list[str], seed: int, count: int = 14) -> list[Arena]
             (AGENT_START, (1.0, 1.0, 1.0))
         ]
         for name in chosen:
-            # Rejection-sample a free spot. Animal-AI retries a *specified* position 20 times
-            # unchanged and then gives up, so an overlapping object simply never spawns; keeping
-            # the boxes apart here is what guarantees the arena contains what it claims to.
+            # Unity retries a fixed spawn point without moving it, so reject overlaps here.
             for _ in range(200):
                 x = round(generator.uniform(6.0, 34.0), 1)
                 z = round(generator.uniform(9.0, 34.0), 1)
@@ -771,11 +731,6 @@ def _boxes_overlap(
     right_size: tuple[float, float, float],
     separation: float = MIN_SEPARATION,
 ) -> bool:
-    """True when two spawn boxes are closer than `separation` on every axis.
-
-    Positions are box centres in x/z and the *base* in y, matching Animal-AI: `Prefab.AdjustY`
-    lifts an object by half its height, so `y` is where the object sits, not its centre.
-    """
     for axis, (extent_left, extent_right) in enumerate(
         zip(left_size, right_size, strict=True)
     ):
@@ -791,7 +746,6 @@ def _boxes_overlap(
             high_left = left_position[axis] + extent_left / 2
             low_right = right_position[axis] - extent_right / 2
             high_right = right_position[axis] + extent_right / 2
-        # Separated on this axis when one box ends at least `separation` before the other starts.
         if high_left + separation <= low_right or high_right + separation <= low_left:
             return False
     return True
@@ -890,7 +844,6 @@ def arena_document(arena: Arena) -> str:
 
 
 def select_competition_configs(directory: str | Path, count: int = 40) -> list[Path]:
-    """An even spread of official `<level>-<task>-<variant>.yml` arenas across all ten levels."""
     pattern = re.compile(r"^(\d+)-(\d+)-(\d+)$")
     candidates = sorted(
         (path for path in Path(directory).glob("*.yml") if pattern.match(path.stem)),
@@ -903,19 +856,6 @@ def select_competition_configs(directory: str | Path, count: int = 40) -> list[P
 
 
 def competition_blocks(paths: list[str | Path]) -> list[tuple[str, list[str]]]:
-    """
-    Lift arenas out of official `competition_configurations/*.yml` files **verbatim**.
-
-    The bodies are spliced as text, never re-emitted, so colours, symbol names, spawner parameters
-    and everything else this module does not model survive untouched. Arenas holding nothing but
-    the agent are skipped, as are any that recolour a goal — a recoloured goal makes GoodGoal and
-    BadGoal visually identical, which would poison the detector labels.
-
-    Arenas that Unity's YAML reader would reject are skipped as well: a single malformed arena
-    aborts deserialization of the whole file, and with no config the arena never builds, the agent
-    never spawns, and Unity reports "Cameras not initialized properly". Fifteen of the official
-    configs tag `colors:` entries `!Vector3` instead of `!RGB`, which trips exactly that.
-    """
     blocks: list[tuple[str, list[str]]] = []
     for path in paths:
         path = Path(path)
@@ -932,7 +872,6 @@ def competition_blocks(paths: list[str | Path]) -> list[tuple[str, list[str]]]:
 
 
 def mistagged_fields(body: list[str]) -> list[tuple[int, str, str]]:
-    """`positions`/`sizes` must hold `!Vector3` and `colors` must hold `!RGB`, or Unity throws."""
     expected = {"positions": "!Vector3", "sizes": "!Vector3", "colors": "!RGB"}
     problems: list[tuple[int, str, str]] = []
     field_name: str | None = None

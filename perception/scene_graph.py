@@ -1,5 +1,3 @@
-"""Build probabilistic scene graphs from flat tracker snapshots."""
-
 from collections import deque
 from dataclasses import dataclass, replace
 import math
